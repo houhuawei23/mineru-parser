@@ -1,8 +1,10 @@
 """Markdown 生成模块：从 JSON 或 zip 提取并生成 Markdown。"""
 
 import io
+import os
 import re
 import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -16,6 +18,30 @@ from mineru_parser.engines.json_parser import (
     find_content_list_json,
     sanitize_text,
 )
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """原子写入文本文件（写同目录临时文件 + ``os.replace``）。
+
+    保证读侧看到的 md 要么不存在、要么是完整内容——批量 resume 的
+    「输出 md 已存在即视为完成」检查因此安全（不会把截断的半篇当作完成品）。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def regenerate_markdown_from_json(
@@ -77,7 +103,7 @@ def regenerate_markdown_from_json(
     markdown = sanitize_text(markdown)
     markdown = convert_html_tables_to_markdown(markdown)
     out_path = output_md or (parsed_dir / "full.md")
-    out_path.write_text(markdown, encoding="utf-8")
+    _atomic_write_text(out_path, markdown)
     logger.info(f"已生成 Markdown: {out_path}")
     return markdown
 
@@ -216,11 +242,23 @@ def build_markdown_from_zip(
         markdown = convert_html_tables_to_markdown(markdown)
 
         md_path = output_dir / output_md_name
-        md_path.write_text(markdown, encoding="utf-8")
+        _atomic_write_text(md_path, markdown)
         logger.info(f"已保存 Markdown: {md_path}")
         return markdown
     finally:
         shutil.rmtree(temp_extract_dir, ignore_errors=True)
+
+
+def _find_part_image(part_images: Path, old_name: str) -> Path | None:
+    """在片段图片目录中定位图片：先精确匹配，再按 stem 匹配其他扩展名。"""
+    src = part_images / old_name
+    if src.exists():
+        return src
+    stem = Path(old_name).stem
+    for f in sorted(part_images.glob(f"{stem}.*")):
+        if f.is_file():
+            return f
+    return None
 
 
 def merge_markdown_parts(
@@ -235,6 +273,10 @@ def merge_markdown_parts(
     将各片段的 md 按顺序拼接，并统一重命名图片引用，复制到 output_dir/{images_dir_name}/。
     仅在存在图片时创建图片目录。
 
+    图注约定：与单文件路径一致，真实图注通过图片引用下方的 ``> caption`` 行保留；
+    片段 md 中 alt 为纯占位（image_XX）时视为无图注。图片文件缺失的引用**原样保留**
+    （不重写出断链）。
+
     :param part_dirs: 各片段输出目录（含 part_md_name 与 images_dir_name/）
     :param output_dir: 最终输出目录
     :param output_md_name: 输出 Markdown 文件名，如 xx.md
@@ -242,13 +284,13 @@ def merge_markdown_parts(
     :param part_md_name: 片段中的 md 文件名
     :return: 合并后的 Markdown 字符串
     """
-    import re
-    import shutil
     from mineru_parser.engines.image_processor import IMAGE_REF_PATTERN
 
     # 匹配 {images_dir_name}/image_xx.png
     esc = re.escape(images_dir_name)
     img_path_re = re.compile(rf"{esc}/(image_\d+\.png)", re.IGNORECASE)
+    # 纯占位 alt（image_processor 的产物），不视作图注
+    placeholder_alt_re = re.compile(r"image[_ ]?\d*", re.IGNORECASE)
     parts_md: list[str] = []
     total_img_idx = 0
     images_dir = output_dir / images_dir_name
@@ -263,30 +305,38 @@ def merge_markdown_parts(
         md = md_path.read_text(encoding="utf-8", errors="replace")
         part_images = part_dir / images_dir_name
 
-        # 按出现顺序收集该片段中的图片引用
+        # 按出现顺序收集该片段中的图片引用；
+        # 仅为「图片文件真实存在」的引用分配新名并重写，缺失的保留原引用。
         refs = IMAGE_REF_PATTERN.findall(md)
         name_map: dict[str, str] = {}  # 旧名 -> 新名
         for _cap, path in refs:
             m = img_path_re.search(path)
-            if m:
-                old_name = m.group(1)
-                if old_name not in name_map:
-                    total_img_idx += 1
-                    new_name = f"image_{total_img_idx:02d}.png"
-                    name_map[old_name] = new_name
+            if not m:
+                continue
+            old_name = m.group(1)
+            if old_name in name_map:
+                continue
+            if _find_part_image(part_images, old_name) is None:
+                logger.warning(f"片段图片缺失，保留原引用: {part_images / old_name}")
+                continue
+            total_img_idx += 1
+            name_map[old_name] = f"image_{total_img_idx:02d}.png"
 
-        # 替换 Markdown 中的引用
-        def replacer(m: re.Match[str]) -> str:
+        # 替换 Markdown 中的引用（name_map 以默认参绑定，避免闭包晚绑定循环变量）
+        def replacer(m: re.Match[str], name_map: "dict[str, str]" = name_map) -> str:
+            alt = m.group(1).strip()
             path = m.group(2)
             mm = img_path_re.search(path)
-            if mm:
-                old_name = mm.group(1)
-                new_name = name_map.get(old_name)
-                if new_name:
-                    new_path = f"{images_dir_name}/{new_name}"
-                    new_cap = Path(new_name).stem
-                    return f"![{new_cap}]({new_path})"
-            return m.group(0)
+            if not mm:
+                return m.group(0)
+            new_name = name_map.get(mm.group(1))
+            if not new_name:
+                return m.group(0)
+            new_ref = f"![{Path(new_name).stem}]({images_dir_name}/{new_name})"
+            # 原 alt 为真实图注时迁移到 "> caption" 行（与单文件路径约定一致）
+            if alt and not placeholder_alt_re.fullmatch(alt):
+                new_ref += f"\n\n> {alt}"
+            return new_ref
 
         md = IMAGE_REF_PATTERN.sub(replacer, md)
 
@@ -295,22 +345,14 @@ def merge_markdown_parts(
             if not images_dir_created:
                 images_dir.mkdir(parents=True, exist_ok=True)
                 images_dir_created = True
-            src = part_images / old_name
-            if src.exists():
-                dest = images_dir / new_name
-                shutil.copy2(src, dest)
-            else:
-                # 尝试无扩展名匹配
-                stem = Path(old_name).stem
-                for f in part_images.glob(f"{stem}.*"):
-                    dest = images_dir / new_name
-                    shutil.copy2(f, dest)
-                    break
+            src = _find_part_image(part_images, old_name)
+            if src is not None:
+                shutil.copy2(src, images_dir / new_name)
 
         parts_md.append(md)
 
     merged = "\n\n".join(parts_md)
     md_path = output_dir / output_md_name
-    md_path.write_text(merged, encoding="utf-8")
+    _atomic_write_text(md_path, merged)
     logger.info(f"已合并 {len(part_dirs)} 个片段，共 {total_img_idx} 张图片")
     return merged

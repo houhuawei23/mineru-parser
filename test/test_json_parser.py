@@ -4,18 +4,17 @@ import json
 import tempfile
 from pathlib import Path
 
-
 from mineru_parser.engines.json_parser import (
-    find_content_list_json,
-    content_list_json_to_markdown,
-    content_list_v2_to_markdown,
+    ContentBlock,
     _extract_text_from_content_list_item,
     _item_to_content_md,
     _list_items_to_markdown,
     _merge_paragraphs,
-    sanitize_text,
+    content_list_json_to_markdown,
+    content_list_v2_to_markdown,
     convert_html_tables_to_markdown,
-    ContentBlock,
+    find_content_list_json,
+    sanitize_text,
 )
 
 
@@ -634,3 +633,154 @@ def test_content_list_json_to_markdown_converts_html_table() -> None:
             assert "**Table 1**" in md
         finally:
             Path(f.name).unlink()
+
+
+# ==================== A10：跨页段落合并的边界处理 ====================
+
+
+def test_join_cross_page_text_inserts_space_for_english() -> None:
+    """两侧边界均为 ASCII 字母数字时应插入单个空格，避免英文单词粘连。"""
+    from mineru_parser.engines.json_parser import _join_cross_page_text
+
+    assert (
+        _join_cross_page_text("end of the", "next page begins")
+        == "end of the next page begins"
+    )
+    assert (
+        _join_cross_page_text("value is 42", "units total") == "value is 42 units total"
+    )
+
+
+def test_merge_paragraphs_no_glued_english_words() -> None:
+    """跨页合并后英文单词不得粘连（回归：'end of the'+'next page' 曾变成 'of thenext'）。"""
+    blocks = [
+        ContentBlock(
+            page_idx=0, markdown="This is the end of the", is_plain_paragraph=True
+        ),
+        ContentBlock(
+            page_idx=1, markdown="next page of the document", is_plain_paragraph=True
+        ),
+    ]
+    merged = _merge_paragraphs(blocks, merge_paragraphs=True)
+    assert len(merged) == 1
+    assert "of the next page" in merged[0].markdown
+    assert "of thenext" not in merged[0].markdown
+
+
+def test_join_cross_page_text_drops_hyphenated_break() -> None:
+    """前块以 - 结尾且后块以小写字母开头：视为跨行断词，去 - 拼接。"""
+    from mineru_parser.engines.json_parser import _join_cross_page_text
+
+    assert _join_cross_page_text("a fundamental under-", "standing of") == (
+        "a fundamental understanding of"
+    )
+
+
+def test_merge_paragraphs_joins_hyphenated_word_across_pages() -> None:
+    """跨页断词合并：'under-' + 'standing' → 'understanding'。"""
+    blocks = [
+        ContentBlock(
+            page_idx=0,
+            markdown="This shows a fundamental under-",
+            is_plain_paragraph=True,
+        ),
+        ContentBlock(
+            page_idx=1,
+            markdown="standing of the method.",
+            is_plain_paragraph=True,
+        ),
+    ]
+    merged = _merge_paragraphs(blocks, merge_paragraphs=True)
+    assert len(merged) == 1
+    assert "fundamental understanding of the method." in merged[0].markdown
+    assert "under- standing" not in merged[0].markdown
+    assert "under-standing" not in merged[0].markdown
+
+
+def test_join_cross_page_text_keeps_cjk_boundary() -> None:
+    """中文边界（及标点边界）不插入空格，保持原行为。"""
+    from mineru_parser.engines.json_parser import _join_cross_page_text
+
+    assert (
+        _join_cross_page_text("本段描述中文内容", "续写内容")
+        == "本段描述中文内容续写内容"
+    )
+    assert _join_cross_page_text("以句号结尾。", "下一句") == "以句号结尾。下一句"
+    assert _join_cross_page_text("mixed 中文", "混排") == "mixed 中文混排"
+
+
+def test_merge_paragraphs_cjk_cross_page_no_space() -> None:
+    """中文段落跨页合并：不得插入空格。"""
+    blocks = [
+        ContentBlock(page_idx=0, markdown="本段描述中文内容", is_plain_paragraph=True),
+        ContentBlock(page_idx=1, markdown="续写内容继续展开", is_plain_paragraph=True),
+    ]
+    merged = _merge_paragraphs(blocks, merge_paragraphs=True)
+    assert len(merged) == 1
+    assert merged[0].markdown == "本段描述中文内容续写内容继续展开"
+
+
+# ==================== P1-14：v2 路径单次文本提取 ====================
+
+
+def test_content_list_v2_footnote_refs_paired_once() -> None:
+    """v2 路径重构后脚注引用仍能配对（text 只提取一次，结果不变）。"""
+    data = [
+        [
+            {
+                "type": "paragraph",
+                "content": {
+                    "paragraph_content": [
+                        {"type": "text", "content": "正文引用了脚注①"}
+                    ]
+                },
+            },
+            {
+                "type": "page_footnote",
+                "content": {
+                    "page_footnote_content": [
+                        {"type": "text", "content": "1 这是脚注内容"}
+                    ]
+                },
+            },
+        ]
+    ]
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as f:
+        json.dump(data, f, ensure_ascii=False)
+        f.flush()
+    try:
+        md = content_list_v2_to_markdown(Path(f.name), inline_footnotes=True)
+        assert "正文引用了脚注" in md
+        assert "这是脚注内容" in md
+    finally:
+        Path(f.name).unlink()
+
+
+def test_content_list_v2_titles_and_paragraphs_intact() -> None:
+    """v2 路径重构后标题/段落/公式内容不受影响。"""
+    data = [
+        [
+            {
+                "type": "title",
+                "content": {
+                    "title_content": [{"type": "text", "content": "第一章"}],
+                    "level": 1,
+                },
+            },
+            {
+                "type": "paragraph",
+                "content": {
+                    "paragraph_content": [{"type": "text", "content": "段落正文"}]
+                },
+            },
+        ]
+    ]
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as f:
+        json.dump(data, f, ensure_ascii=False)
+        f.flush()
+    try:
+        md = content_list_v2_to_markdown(Path(f.name))
+        assert "# 第一章" in md
+        assert "段落正文" in md
+    finally:
+        Path(f.name).unlink()

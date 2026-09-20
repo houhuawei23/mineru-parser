@@ -15,12 +15,12 @@ from mineru_parser.commands._shared import (
     validate_token,
 )
 from mineru_parser.console import (
+    RichProgressReporter,
     console,
     make_progress_callback,
     print_error,
     render_result_panel,
     render_run_header,
-    RichProgressReporter,
 )
 from mineru_parser.core.orchestrator import orchestrate_parse
 from mineru_parser.engines.cache import cache_group_dir, compute_source_hash
@@ -89,19 +89,29 @@ def parse_cmd(
     # 判断 URL 还是本地文件，并推导输出目录与 md 文件名
     s = str(input_path)
     if s.startswith(("http://", "https://")):
-        out_dir = output or Path.cwd()
-        result = resolve_input_to_pdf(s, out_dir)
+        # PDF 一律先下载到当前工作目录（与 -o 输出语义解耦）；
+        # -o 语义与本地文件统一：.md 路径 → <parent>/<stem>_parsed/，目录 → 直接作为输出目录
+        result = resolve_input_to_pdf(s, Path.cwd(), timeout=cfg.pdf_download_timeout)
         if not result[0]:
             print_error(f"下载失败: {s}", quiet=rc.quiet)
             log_run_result(False, None, 0.0)
             raise typer.Exit(1)
         pdf_path, stem = result
-        if output:
-            output_dir = out_dir / f"{stem}{cfg.output_parsed_suffix}"
+        # 下载内容预检：避免把 HTML 错误页当 PDF 上传后才在轮询阶段失败
+        err = validate_pdf(pdf_path)
+        if err is not None:
+            print_error(f"下载的内容不是有效 PDF — {err}", quiet=rc.quiet)
+            log_run_result(False, None, 0.0)
+            raise typer.Exit(1)
+        if output is None:
+            output_dir = Path.cwd() / stem
+            md_name = "full.md"
+        elif output.suffix == ".md":
+            output_dir = output.parent / f"{stem}{cfg.output_parsed_suffix}"
             md_name = f"{stem}.md"
         else:
-            output_dir = out_dir / stem
-            md_name = "full.md"
+            output_dir = output
+            md_name = f"{stem}.md"
     else:
         p = Path(input_path)
         if not p.exists():
@@ -129,8 +139,15 @@ def parse_cmd(
             output_dir = p.parent / p.stem
             md_name = "full.md"
 
-    if output_dir.exists() and not (force or rc.force):
-        logger.warning(f"输出目录已存在: {output_dir}，使用 -f 强制覆盖")
+    # -f 强制语义（真正生效）：输出目录已存在且非空时，未加 -f 直接报错退出。
+    # 即便加了 -f，编排层也只覆盖本轮产物（md/images），不会删除目录中其他文件。
+    if output_dir.exists() and any(output_dir.iterdir()) and not (force or rc.force):
+        print_error(
+            f"输出目录已存在且非空: {output_dir}（使用 -f/--force 强制覆盖）",
+            quiet=rc.quiet,
+        )
+        log_run_result(False, None, 0.0)
+        raise typer.Exit(1)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     md_opts = build_md_options(

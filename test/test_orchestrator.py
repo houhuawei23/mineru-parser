@@ -1,12 +1,15 @@
 """orchestrate_parse 缓存路径集成测试。
 
 验证修复点：切分场景下，首次解析写入缓存后，第二次解析应直接命中缓存、不调用 API。
-全程 mock 传输层与 Markdown 构建，避免网络与真实 zip 依赖。
+全程 mock 传输层与 Markdown 构建，避免网络依赖；缓存写入使用真实 zip 字节
+（读取侧会做完整性校验，伪造字节会被当作损坏缓存删除）。
 """
 
 from __future__ import annotations
 
+import io
 import threading
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +28,16 @@ from mineru_parser.models.params import ParseParams, RunContext
 fitz = pytest.importorskip("fitz")
 
 _ORCH = "mineru_parser.core.orchestrator"
+
+_FAKE_ZIP = b"zip-bytes"
+
+
+def _make_zip_bytes(payload: bytes = _FAKE_ZIP) -> bytes:
+    """构造结构有效的 zip 字节串（满足读取侧完整性校验）。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("inner.txt", payload.decode("utf-8", errors="replace"))
+    return buf.getvalue()
 
 
 def _make_pdf(path: Path, num_pages: int) -> None:
@@ -104,7 +117,7 @@ def test_split_pdf_cache_roundtrip(tmp_path: Path) -> None:
 
     def fake_download(*a, **kw):
         api_calls["download"] += 1
-        return b"zip-bytes"
+        return _make_zip_bytes()
 
     def track(phase: str, info: dict) -> None:
         events.append((phase, info))
@@ -126,7 +139,7 @@ def test_split_pdf_cache_roundtrip(tmp_path: Path) -> None:
     assert api_calls["apply"] == 2  # 两个片段各申请一次
     assert api_calls["download"] == 2
     for f in fragment_files:
-        assert f.exists() and f.read_bytes() == b"zip-bytes"
+        assert f.exists() and f.read_bytes() == _make_zip_bytes()
 
     # 每个片段的 part_start 必须先于对应 part_complete（进度条可见性）
     starts = [i for p, i in events if p == "part_start"]
@@ -250,9 +263,9 @@ def test_poll_err_msg_propagates(tmp_path: Path) -> None:
             f"{_ORCH}.poll_batch_result",
             side_effect=ParseError("解析失败: 内部错误"),
         ),
+        pytest.raises(ParseError, match="内部错误"),
     ):
-        with pytest.raises(ParseError, match="内部错误"):
-            orchestrate_parse(params, ctx)
+        orchestrate_parse(params, ctx)
 
 
 def test_fragment_failure_raises_with_count(tmp_path: Path) -> None:
@@ -288,3 +301,90 @@ def test_fragment_failure_raises_with_count(tmp_path: Path) -> None:
     ):
         with pytest.raises(ParseError, match="1/2 个片段解析失败"):
             orchestrate_parse(params, ctx)
+
+
+# ==================== A4：输出目录数据安全守卫 ====================
+
+
+def _run_split_merge_to(output_dir: Path, pdf_path: Path) -> None:
+    """以 mock 传输层的方式跑一次完整「切分→合并」编排，输出到 output_dir。"""
+    cache_dir = output_dir.parent / "cache"
+    params, ctx = _build_params_and_ctx(pdf_path, cache_dir, output_dir)
+    with (
+        patch(
+            f"{_ORCH}.apply_upload_urls",
+            return_value={
+                "batch_id": "b",
+                "file_urls": ["u"],
+                "upload_headers": [{"Content-Type": "application/pdf"}],
+            },
+        ),
+        patch(f"{_ORCH}.upload_file_to_url", return_value=True),
+        patch(f"{_ORCH}.poll_batch_result", return_value={"full_zip_url": "x"}),
+        patch(f"{_ORCH}.download_zip", return_value=_make_zip_bytes()),
+        patch(f"{_ORCH}.build_markdown_from_zip", return_value="# part"),
+        patch(f"{_ORCH}.merge_markdown_parts", return_value="# merged"),
+    ):
+        from mineru_parser.core.orchestrator import orchestrate_parse
+
+        orchestrate_parse(params, ctx)
+
+
+def test_split_merge_preserves_unrelated_files(tmp_path: Path) -> None:
+    """A4 守卫：切分合并后，输出目录中与本次运行无关的既有文件必须原样保留。"""
+    from mineru_parser.core.orchestrator import orchestrate_parse  # noqa: F401
+
+    pdf_path = tmp_path / "big.pdf"
+    _make_pdf(pdf_path, 60)
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    # 预置与解析无关的用户内容（旧代码的 _clean_output_dir 会把这些全部删掉）
+    user_file = output_dir / "随手记.txt"
+    user_file.write_text("重要笔记", encoding="utf-8")
+    user_nested = output_dir / "important" / "sub"
+    user_nested.mkdir(parents=True)
+    (user_nested / "data.md").write_text("# user data", encoding="utf-8")
+    user_image = output_dir / "images" / "photo.png"
+    user_image.parent.mkdir()
+    user_image.write_bytes(b"\x89PNG-user-photo")
+
+    _run_split_merge_to(output_dir, pdf_path)
+
+    assert user_file.exists()
+    assert user_file.read_text(encoding="utf-8") == "重要笔记"
+    assert (user_nested / "data.md").read_text(encoding="utf-8") == "# user data"
+    assert user_image.read_bytes() == b"\x89PNG-user-photo"
+
+
+def test_publish_outputs_moves_products_without_deleting(tmp_path: Path) -> None:
+    """_publish_outputs：仅移动本轮产物；同名 images/ 目录逐文件合并而非替换。"""
+    from mineru_parser.core.orchestrator import _publish_outputs
+
+    produced = tmp_path / "produced"
+    (produced / "images").mkdir(parents=True)
+    (produced / "doc.md").write_text("# merged", encoding="utf-8")
+    (produced / "images" / "image_01.png").write_bytes(b"new-img")
+
+    target = tmp_path / "target"
+    (target / "images").mkdir(parents=True)
+    (target / "images" / "image_01.png").write_bytes(b"old-img")
+    (target / "images" / "user_keeping.png").write_bytes(b"user-file")
+    (target / "notes.txt").write_text("keep me", encoding="utf-8")
+
+    _publish_outputs(produced, target)
+
+    assert (target / "doc.md").read_text(encoding="utf-8") == "# merged"
+    # 同名产物文件被覆盖为最新版本
+    assert (target / "images" / "image_01.png").read_bytes() == b"new-img"
+    # 用户既有文件不受影响
+    assert (target / "images" / "user_keeping.png").read_bytes() == b"user-file"
+    assert (target / "notes.txt").read_text(encoding="utf-8") == "keep me"
+    # 产物目录已被移空（移动而非复制）
+    assert not (produced / "doc.md").exists()
+
+
+def test_clean_output_dir_removed(tmp_path: Path) -> None:
+    """旧的 _clean_output_dir（会清空输出目录）已被移除，防止回归引入。"""
+    import mineru_parser.core.orchestrator as orch
+
+    assert not hasattr(orch, "_clean_output_dir")

@@ -61,8 +61,6 @@ cache:
   dir: "~/.cache/mineru_parser"
   # 计算 PDF 哈希时的读块大小（字节）
   hash_chunk_size: 8192
-  # 缓存键子目录前缀长度（用于分片存储）
-  key_prefix_len: 2
 
 # ==================== Markdown 输出选项 ====================
 markdown:
@@ -80,12 +78,8 @@ output:
   parsed_suffix: "_parsed"
   # zip 缓存文件名后缀
   zip_suffix: "_parsed.zip"
-  # from-json 默认输出 md 文件名（当用户未指定 -o 时）
-  default_md_name: "full.md"
   # 图片子目录名
   images_dir: "images"
-  # 图片文件名模式，{idx} 为序号
-  image_filename_pattern: "image_{idx:02d}.png"
 
 # ==================== 批量处理 ====================
 batch:
@@ -101,10 +95,6 @@ batch:
 pdf_download:
   # 下载超时（秒）
   timeout: 120
-  # 最小有效内容长度（字节），低于此值视为无效
-  min_content_size: 100
-  # URL 来源的 output stem 最大长度
-  url_stem_max_len: 80
 
 # ==================== 配置加载 ====================
 config:

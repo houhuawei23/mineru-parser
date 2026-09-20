@@ -16,6 +16,8 @@ from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 
+from loguru import logger
+
 
 class JobStatus(str, Enum):
     """任务状态枚举。"""
@@ -49,12 +51,54 @@ class BatchStateManager:
         """
         初始化状态管理器。
 
+        状态库损坏（进程中断导致的截断/非法页面等）时不让整个批次裸崩：
+        将坏文件隔离为 ``.bak`` 后就地重建，代价只是丢一次断点信息。
+
         :param state_file: SQLite 状态文件路径
         """
         self.state_file = state_file
         self._local = threading.local()
         self._transition_lock = threading.Lock()
+        try:
+            self._ensure_db()
+        except sqlite3.DatabaseError as e:
+            self._close_local_connection()
+            self._quarantine_corrupt_db(e)
+
+    def _close_local_connection(self) -> None:
+        """关闭并丢弃当前线程可能已建立的（坏）连接。"""
+        if hasattr(self._local, "connection"):
+            try:
+                self._local.connection.close()
+            except sqlite3.Error:
+                pass
+            delattr(self._local, "connection")
+
+    def _quarantine_corrupt_db(self, exc: sqlite3.DatabaseError) -> None:
+        """将损坏的状态库（含 WAL/SHM 附属文件）改名隔离为 ``.bak`` 并重建。"""
+        logger.warning(f"状态库损坏，将隔离为 .bak 并重建: {self.state_file} ({exc})")
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(str(self.state_file) + suffix)
+            if not src.exists():
+                continue
+            bak = Path(str(src) + ".bak")
+            try:
+                bak.unlink(missing_ok=True)
+                src.replace(bak)
+            except OSError as move_err:
+                logger.error(f"隔离损坏状态库失败: {src} ({move_err})")
+                raise
         self._ensure_db()
+
+    def _parse_status(self, raw: str) -> JobStatus:
+        """解析状态字符串；未知值（手改/旧版本残留）按 PENDING 处理而非抛 ValueError。"""
+        try:
+            return JobStatus(raw)
+        except ValueError:
+            logger.warning(
+                f"状态库中存在未知状态 {raw!r}，按 pending 处理: {self.state_file}"
+            )
+            return JobStatus.PENDING
 
     def _get_connection(self) -> sqlite3.Connection:
         """获取线程本地的数据库连接。"""
@@ -98,7 +142,7 @@ class BatchStateManager:
             if row:
                 return JobRecord(
                     file_path=row["file_path"],
-                    status=JobStatus(row["status"]),
+                    status=self._parse_status(row["status"]),
                     retry_count=row["retry_count"],
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],

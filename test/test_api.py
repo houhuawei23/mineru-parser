@@ -1,7 +1,7 @@
 """API 模块单元测试。"""
 
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
@@ -580,8 +580,8 @@ class TestDownloadZip:
         # 至少有两种不同的 headers 被尝试
         assert len(set(str(h) for h in headers_used)) >= 1
 
-    def test_insecure_fallback_doubles_attempts(self) -> None:
-        """allow_insecure_fallback=True 时，每次重试会额外尝试 verify=False。"""
+    def test_insecure_fallback_only_on_final_attempt(self) -> None:
+        """allow_insecure_fallback=True 时，仅最后一次尝试额外尝试 verify=False。"""
         mock_response = Mock()
         mock_response.status_code = 500
 
@@ -597,5 +597,136 @@ class TestDownloadZip:
             session=mock_session,
             allow_insecure_fallback=True,
         )
-        # 2 retries * 2 SSL variants * 2 header variants = 8
-        assert mock_session.get.call_count == 2 * 2 * 2
+        # attempt0: 仅 verify=True * 2 headers = 2；attempt1（最终）：2 SSL * 2 headers = 4
+        assert mock_session.get.call_count == 2 + 2 * 2 * 1
+        verify_flags = [
+            call.kwargs.get("verify", call[1].get("verify"))
+            for call in mock_session.get.call_args_list
+        ]
+        # 非最终尝试全部 verify=True；verify=False 只出现在最后的尝试中
+        assert verify_flags[:2] == [True, True]
+        assert verify_flags[2:] == [True, True, False, False]
+
+    def test_read_timeout_returns_none(self) -> None:
+        """ReadTimeout 等所有 RequestException 都应被捕获（契约：失败返回 None）。"""
+        mock_session = Mock()
+        mock_session.get.side_effect = requests.ReadTimeout("timed out")
+
+        result = download_zip(
+            zip_url="https://download.example.com/result.zip",
+            token="test_token",
+            timeout=60,
+            max_retries=2,
+            retry_wait_cap=0.01,
+            session=mock_session,
+        )
+        assert result is None
+
+
+class TestPollFailFast:
+    """P1-7：轮询对 401/403 与持续业务错误的快速失败及封顶退避。"""
+
+    def test_401_fails_immediately(self) -> None:
+        """HTTP 401：立即抛 ParseError，不再烧满 max_wait。"""
+        mock_response = Mock()
+        mock_response.status_code = 401
+        mock_session = Mock()
+        mock_session.get.return_value = mock_response
+
+        with (
+            patch("mineru_parser.core.api_client.time.sleep") as mock_sleep,
+            pytest.raises(ParseError, match="鉴权失败"),
+        ):
+            poll_batch_result(
+                token="bad_token",
+                base_url="https://api.example.com",
+                batch_id="b",
+                poll_interval=10,
+                max_wait=1200,
+                timeout=30,
+                session=mock_session,
+            )
+        assert mock_session.get.call_count == 1
+        mock_sleep.assert_not_called()
+
+    def test_403_fails_immediately(self) -> None:
+        mock_response = Mock()
+        mock_response.status_code = 403
+        mock_session = Mock()
+        mock_session.get.return_value = mock_response
+
+        with pytest.raises(ParseError, match="403"):
+            poll_batch_result(
+                token="t",
+                base_url="https://api.example.com",
+                batch_id="b",
+                poll_interval=10,
+                max_wait=1200,
+                timeout=30,
+                session=mock_session,
+            )
+        assert mock_session.get.call_count == 1
+
+    def test_repeated_business_code_fails_fast(self) -> None:
+        """同一业务错误码连续出现 3 次：快速失败，不等到超时。"""
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"code": 5001, "msg": "内部错误"}
+        mock_session = Mock()
+        mock_session.get.return_value = mock_response
+
+        with patch("mineru_parser.core.api_client.time.sleep"):
+            with pytest.raises(ParseError, match="5001"):
+                poll_batch_result(
+                    token="t",
+                    base_url="https://api.example.com",
+                    batch_id="b",
+                    poll_interval=10,
+                    max_wait=1200,
+                    timeout=30,
+                    session=mock_session,
+                )
+        # 第 3 次出现即失败
+        assert mock_session.get.call_count == 3
+
+    def test_alternating_business_codes_keep_retrying(self) -> None:
+        """错误码交替变化（瞬时抖动）：不应快速失败，直至超时。"""
+        mock_response = Mock()
+        mock_response.status_code = 200
+        cycle = {"n": 0}
+
+        def alternating_json():
+            cycle["n"] += 1
+            code = 5001 if cycle["n"] % 2 else 5002
+            return {"code": code, "msg": f"e{code}"}
+
+        mock_response.json.side_effect = alternating_json
+        mock_session = Mock()
+        mock_session.get.return_value = mock_response
+
+        with patch("mineru_parser.core.api_client.time.sleep"):
+            with pytest.raises(ParseError, match="解析超时"):
+                poll_batch_result(
+                    token="t",
+                    base_url="https://api.example.com",
+                    batch_id="b",
+                    poll_interval=10,
+                    max_wait=0.05,
+                    timeout=30,
+                    session=mock_session,
+                )
+        assert mock_session.get.call_count >= 4
+
+    def test_transient_backoff_grows_but_capped(self) -> None:
+        """瞬态错误退避：指数增长但封顶 60s。"""
+        from mineru_parser.core.api_client import (
+            _POLL_BACKOFF_CAP_S,
+            _transient_backoff,
+        )
+
+        assert _transient_backoff(10, 1) == 10
+        assert _transient_backoff(10, 2) == 20
+        assert _transient_backoff(10, 3) == 40
+        assert _transient_backoff(10, 4) == _POLL_BACKOFF_CAP_S
+        assert _transient_backoff(10, 100) == _POLL_BACKOFF_CAP_S
+        assert _transient_backoff(0.01, 10) <= _POLL_BACKOFF_CAP_S

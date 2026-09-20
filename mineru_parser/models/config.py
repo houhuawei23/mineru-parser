@@ -120,14 +120,13 @@ class CacheConfig(BaseModel):
     enabled: bool = True
     dir: Path = Field(default=Path("~/.cache/mineru_parser"))
     hash_chunk_size: int = 8192
-    key_prefix_len: int = 2
 
     @field_validator("dir", mode="before")
     @classmethod
     def _expand(cls, v: Any) -> Path:
         return Path(v).expanduser()
 
-    @field_validator("hash_chunk_size", "key_prefix_len")
+    @field_validator("hash_chunk_size")
     @classmethod
     def _positive(cls, v: int) -> int:
         if v <= 0:
@@ -157,9 +156,7 @@ class OutputConfig(BaseModel):
 
     parsed_suffix: str = "_parsed"
     zip_suffix: str = "_parsed.zip"
-    default_md_name: str = "full.md"
     images_dir: str = "images"
-    image_filename_pattern: str = "image_{idx:02d}.png"
 
     @field_validator("images_dir")
     @classmethod
@@ -197,9 +194,8 @@ class BatchConfig(BaseModel):
 class PdfDownloadConfig(BaseModel):
     model_config = _FORBID
 
+    # URL/arXiv PDF 下载超时（秒），由 commands/parse.py 在解析 URL 输入时使用
     timeout: int = 120
-    min_content_size: int = 100
-    url_stem_max_len: int = 80
 
     @field_validator("timeout")
     @classmethod
@@ -311,10 +307,6 @@ class RootConfig(BaseModel):
     def cache_hash_chunk_size(self) -> int:
         return self.cache.hash_chunk_size
 
-    @property
-    def cache_key_prefix_len(self) -> int:
-        return self.cache.key_prefix_len
-
     # output
     @property
     def output_parsed_suffix(self) -> str:
@@ -325,16 +317,8 @@ class RootConfig(BaseModel):
         return self.output.zip_suffix
 
     @property
-    def output_default_md_name(self) -> str:
-        return self.output.default_md_name
-
-    @property
     def output_images_dir(self) -> str:
         return self.output.images_dir
-
-    @property
-    def output_image_filename_pattern(self) -> str:
-        return self.output.image_filename_pattern
 
     # download
     @property
@@ -370,14 +354,6 @@ class RootConfig(BaseModel):
     @property
     def pdf_download_timeout(self) -> int:
         return self.pdf_download.timeout
-
-    @property
-    def pdf_download_min_size(self) -> int:
-        return self.pdf_download.min_content_size
-
-    @property
-    def pdf_url_stem_max_len(self) -> int:
-        return self.pdf_download.url_stem_max_len
 
     def get(self, path: str, default: Any = None) -> Any:
         """按点分路径获取任意配置项（基于序列化字典，``Path`` 会以字符串返回）。"""

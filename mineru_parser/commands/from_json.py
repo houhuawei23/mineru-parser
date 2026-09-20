@@ -46,7 +46,22 @@ def from_json_cmd(
         page_number=page_number,
         no_footnote=no_footnote,
     )
-    output_md = output if output and str(output).endswith(".md") else None
+    # -o 语义：.md 路径 → 指定文件；目录（或不带后缀的新路径）→ 写入 <dir>/full.md；
+    # 其余（如 .txt）显式报错，不再静默忽略后缀。
+    output_md: Path | None = None
+    if output is not None:
+        if output.suffix == ".md":
+            output_md = output
+        elif output.is_dir() or (not output.suffix and not output.exists()):
+            output.mkdir(parents=True, exist_ok=True)
+            output_md = output / "full.md"
+        else:
+            print_error(
+                f"不支持的 -o 输出路径（既非 .md 文件也非目录）: {output}",
+                quiet=rc.quiet,
+            )
+            log_run_result(False, None, 0.0)
+            raise typer.Exit(1)
     result = regenerate_markdown_from_json(input_dir, output_md=output_md, **md_opts)
     if result:
         out_path = output_md or (input_dir / "full.md")

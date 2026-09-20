@@ -10,12 +10,13 @@ MinerU PDF 解析器：将 PDF 解析为 Markdown，支持页眉、页脚、页�
 
 __version__ = "2.2.0"
 
-from mineru_parser.models.config import ConfigError, RootConfig as Config, load_config
-from mineru_parser.models.params import ParseParams, RunContext
-from mineru_parser.core.orchestrator import orchestrate_parse, parse_pdf_via_api
 from mineru_parser.core.batch import run_batch
+from mineru_parser.core.orchestrator import orchestrate_parse, parse_pdf_via_api
 from mineru_parser.core.result import ParseResult
 from mineru_parser.engines.markdown import regenerate_markdown_from_json
+from mineru_parser.models.config import ConfigError, load_config
+from mineru_parser.models.config import RootConfig as Config
+from mineru_parser.models.params import ParseParams, RunContext
 
 __all__ = [
     "__version__",

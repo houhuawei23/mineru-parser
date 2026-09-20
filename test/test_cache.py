@@ -1,6 +1,8 @@
 """缓存模块单元测试。"""
 
+import io
 import time
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -18,14 +20,19 @@ from mineru_parser.engines.cache import (
 )
 
 
-def create_mock_config(
-    cache_hash_chunk_size: int = 8192, cache_key_prefix_len: int = 2
-):
+def create_mock_config(cache_hash_chunk_size: int = 8192):
     """创建一个模拟的配置对象。"""
     config = Mock()
     config.cache_hash_chunk_size = cache_hash_chunk_size
-    config.cache_key_prefix_len = cache_key_prefix_len
     return config
+
+
+def make_zip_bytes(payload: bytes = b"hello") -> bytes:
+    """构造一个结构有效的 zip 字节串（供缓存读写的真实往返使用）。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("inner.txt", payload)
+    return buf.getvalue()
 
 
 class TestComputePdfHash:
@@ -227,24 +234,40 @@ class TestGetCachedZip:
     def test_cache_hit_returns_content(self, tmp_path: Path) -> None:
         cache_file = tmp_path / "cache" / "vlm" / "doc_00000000" / "full.zip"
         cache_file.parent.mkdir(parents=True)
-        zip_content = b"fake zip content"
+        zip_content = make_zip_bytes(b"vlm-result")
         cache_file.write_bytes(zip_content)
 
         assert get_cached_zip(cache_file) == zip_content
+
+    def test_corrupt_cache_deleted_on_read(self, tmp_path: Path) -> None:
+        """损坏/截断的缓存 zip：读取返回 None 并删除坏文件（避免永久投毒）。"""
+        cache_file = tmp_path / "cache" / "vlm" / "doc_00000000" / "full.zip"
+        cache_file.parent.mkdir(parents=True)
+        # 非法字节
+        cache_file.write_bytes(b"this is not a zip at all")
+        assert get_cached_zip(cache_file) is None
+        assert not cache_file.exists()
+        # 真实 zip 截断（中央目录破坏）
+        good = make_zip_bytes(b"x" * 4096)
+        cache_file.write_bytes(good[: len(good) // 2])
+        assert get_cached_zip(cache_file) is None
+        assert not cache_file.exists()
 
     def test_different_cache_files_isolated(self, tmp_path: Path) -> None:
         """不同模型/片段路径互不影响（不再需要 model_version 参数，路径即隔离）。"""
         base = tmp_path / "cache" / "vlm" / "doc_00000000"
         vlm_zip = base / "full.zip"
         vlm_zip.parent.mkdir(parents=True)
-        vlm_zip.write_bytes(b"vlm")
+        vlm_content = make_zip_bytes(b"vlm")
+        vlm_zip.write_bytes(vlm_content)
 
         other = tmp_path / "cache" / "pipeline" / "doc_00000000" / "full.zip"
         other.parent.mkdir(parents=True)
-        other.write_bytes(b"pipeline")
+        other_content = make_zip_bytes(b"pipeline")
+        other.write_bytes(other_content)
 
-        assert get_cached_zip(vlm_zip) == b"vlm"
-        assert get_cached_zip(other) == b"pipeline"
+        assert get_cached_zip(vlm_zip) == vlm_content
+        assert get_cached_zip(other) == other_content
 
 
 class TestSaveToCache:
@@ -263,17 +286,40 @@ class TestSaveToCache:
 
     def test_creates_directory_structure(self, tmp_path: Path) -> None:
         cache_file = tmp_path / "cache" / "nested" / "vlm" / "doc_00000000" / "full.zip"
-        save_to_cache(cache_file, b"x")
+        save_to_cache(cache_file, make_zip_bytes(b"x"))
 
         assert cache_file.exists()
         assert cache_file.parent.exists()
 
     def test_roundtrip(self, tmp_path: Path) -> None:
-        """save -> get 一致性。"""
+        """save -> get 一致性（真实 zip 往返）。"""
         cache_file = tmp_path / "cache" / "vlm" / "doc_00000000" / "p51-55.zip"
-        content = b"the zip"
+        content = make_zip_bytes(b"the zip payload")
         save_to_cache(cache_file, content)
         assert get_cached_zip(cache_file) == content
+
+    def test_atomic_write_no_tmp_residue(self, tmp_path: Path) -> None:
+        """原子写入：成功后不残留 .tmp 临时文件，覆盖旧内容完整生效。"""
+        cache_file = tmp_path / "cache" / "vlm" / "doc_00000000" / "full.zip"
+        save_to_cache(cache_file, make_zip_bytes(b"old"))
+        save_to_cache(cache_file, make_zip_bytes(b"new"))
+        leftovers = list(cache_file.parent.glob(".*.tmp"))
+        assert leftovers == []
+        assert get_cached_zip(cache_file) == make_zip_bytes(b"new")
+
+    def test_failed_write_keeps_old_content(self, tmp_path: Path, monkeypatch) -> None:
+        """写入中途失败（os.replace 抛错）：旧缓存完好，无临时文件残留。"""
+        cache_file = tmp_path / "cache" / "vlm" / "doc_00000000" / "full.zip"
+        old_content = make_zip_bytes(b"old")
+        save_to_cache(cache_file, old_content)
+
+        def boom(src, dst):
+            raise OSError("simulated crash")
+
+        monkeypatch.setattr("mineru_parser.engines.cache.os.replace", boom)
+        assert save_to_cache(cache_file, make_zip_bytes(b"broken")) is None
+        assert cache_file.read_bytes() == old_content
+        assert list(cache_file.parent.glob(".*.tmp")) == []
 
 
 class TestCacheKeyDeterminism:

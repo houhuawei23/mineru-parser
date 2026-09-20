@@ -297,9 +297,14 @@ class ContentBlock:
 
 @dataclass
 class ParsedPage:
-    """解析后的页面数据。"""
+    """解析后的页面数据。
 
-    content_blocks: list[ContentBlock] = field(default_factory=list)
+    ``content_blocks`` 实际存放 v1 路径的中间元组
+    ``(markdown, 原始 item, is_plain_paragraph, 已提取的 text)``，
+    仅在 :func:`content_list_json_to_markdown` 内部流转。
+    """
+
+    content_blocks: list[tuple[str, dict, bool, str]] = field(default_factory=list)
     footnotes: list[str] = field(default_factory=list)
     meta: PageMeta = field(default_factory=PageMeta)
 
@@ -414,6 +419,28 @@ def _ends_with_sentence_end(text: str) -> bool:
     return bool(text.rstrip() and text.rstrip()[-1] in SENTENCE_END_CHARS)
 
 
+def _join_cross_page_text(left: str, right: str) -> str:
+    """拼接跨页段落文本，处理中英文边界与行尾连字符。
+
+    - 两侧边界均为 ASCII 字母/数字时插入单个空格：
+      "end of the" + "next page" → "end of the next page"（否则会粘连成 "of thenext"）；
+    - 左侧以 ``-`` 结尾且右侧以小写 ASCII 字母开头：视为 OCR 跨行断词，
+      去 ``-`` 直接拼接："infor-" + "mation" → "information"；
+    - 其余边界（中文、标点等）直接拼接，保持原行为。
+    """
+    if not left:
+        return right
+    if not right:
+        return left
+    first = right[0]
+    if left.endswith("-") and first.isascii() and first.islower():
+        return left[:-1] + right
+    last = left[-1]
+    if last.isascii() and last.isalnum() and first.isascii() and first.isalnum():
+        return f"{left} {right}"
+    return left + right
+
+
 def _detect_language(text: str) -> str:
     """检测文本主要语言，返回 'zh' 或 'en'。"""
     if not text:
@@ -495,7 +522,7 @@ def _merge_paragraphs(
             if _ends_with_sentence_end(merged_md):
                 break
 
-            merged_md = merged_md + next_block.markdown
+            merged_md = _join_cross_page_text(merged_md, next_block.markdown)
             merged_fn_pairs.extend(next_block.footnote_pairs)
             merged_page = next_block.page_idx
             j += 1
@@ -666,7 +693,7 @@ def content_list_json_to_markdown(
         footnotes = page.footnotes
         fn_idx = 0
 
-        for md, item, is_plain, text in page.content_blocks:
+        for md, _item, is_plain, text in page.content_blocks:
             refs = _extract_footnote_refs(text)
             pairs = []
             for _ in refs:
@@ -834,7 +861,9 @@ def _convert_v2_to_content_blocks(
         if not isinstance(page_items, list):
             continue
 
-        page_blocks: list[tuple[str, dict, bool]] = []  # (md, item, is_plain)
+        page_blocks: list[
+            tuple[str, dict, bool, str]
+        ] = []  # (md, item, is_plain, text)
 
         for item in page_items:
             t = item.get("type", "")
@@ -856,9 +885,9 @@ def _convert_v2_to_content_blocks(
             elif t == "title":
                 level = content.get("level", 1)
                 md = f"{'#' * min(level, 6)} {text}"
-                page_blocks.append((md, item, False))
+                page_blocks.append((md, item, False, text))
             elif t == "paragraph":
-                page_blocks.append((text, item, True))
+                page_blocks.append((text, item, True, text))
             elif t == "list":
                 list_type = (
                     content.get("list_type", "") if isinstance(content, dict) else ""
@@ -874,7 +903,7 @@ def _convert_v2_to_content_blocks(
                 if item_texts:
                     md = _list_items_to_markdown(item_texts, sub_type=list_type)
                     if md:
-                        page_blocks.append((md, item, False))
+                        page_blocks.append((md, item, False, text))
             elif t == "code":
                 caption = _get_code_caption_from_content_v2(content)
                 code_body = _get_code_content_from_content_v2(content)
@@ -889,7 +918,7 @@ def _convert_v2_to_content_blocks(
                 if code_body:
                     md_parts.append(f"```{lang}\n{code_body}\n```")
                 if md_parts:
-                    page_blocks.append(("\n\n".join(md_parts), item, False))
+                    page_blocks.append(("\n\n".join(md_parts), item, False, text))
             elif t == "equation_interline":
                 math = (
                     content.get("math_content", "") if isinstance(content, dict) else ""
@@ -897,21 +926,20 @@ def _convert_v2_to_content_blocks(
                 math = sanitize_text(math).strip()
                 if math:
                     if math.startswith("$$") and math.endswith("$$"):
-                        page_blocks.append((math, item, False))
+                        page_blocks.append((math, item, False, text))
                     else:
-                        page_blocks.append((f"$${math}$$", item, False))
+                        page_blocks.append((f"$${math}$$", item, False, text))
             elif t in ("image", "chart"):
                 img_md = _build_image_markdown_v2(item)
                 if img_md:
-                    page_blocks.append((img_md, item, False))
+                    page_blocks.append((img_md, item, False, text))
             elif t == "table" or text:
-                page_blocks.append((text, item, False))
+                page_blocks.append((text, item, False, text))
 
-        # 为该页的所有内容块计算脚注引用
+        # 为该页的所有内容块计算脚注引用（复用上方已提取的 text，避免重复提取两次）
         footnotes = pages_footnotes[page_idx]
         fn_idx = 0
-        for md, item, is_plain in page_blocks:
-            text = _get_text_from_content_v2(item.get("content", {}))
+        for md, _item, is_plain, text in page_blocks:
             refs = _extract_footnote_refs(text)
             pairs = []
             for _ in refs:

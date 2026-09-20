@@ -11,11 +11,47 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
 
 from loguru import logger
+
+# 命令行中的敏感参数模式：-t/--token 的值、任意 ``token=<值>`` 形态
+_TOKEN_FLAG_PATTERN = re.compile(r"^(-t|--token)$", re.IGNORECASE)
+_TOKEN_KV_PATTERN = re.compile(r"(token=)(\S+)", re.IGNORECASE)
+_MASKED = "***"
+
+
+def scrub_sensitive_args(run_command: list[str]) -> list[str]:
+    """清洗命令行参数中的敏感值（API Token），避免明文落入日志文件。
+
+    - ``-t <值>`` / ``--token <值>``：值替换为 ``***``，参数名保留；
+    - ``--token=<值>``：整段替换为 ``--token=***``；
+    - 任意参数中的 ``token=<值>`` 子串（如环境变量前缀）：值部分掩码。
+    """
+    scrubbed: list[str] = []
+    mask_next = False
+    for arg in run_command:
+        text = str(arg)
+        if mask_next:
+            scrubbed.append(_MASKED)
+            mask_next = False
+            continue
+        if _TOKEN_FLAG_PATTERN.match(text):
+            scrubbed.append(text)
+            mask_next = True
+            continue
+        if text.lower().startswith("--token="):
+            scrubbed.append("--token=***")
+            continue
+        if "token=" in text.lower():
+            scrubbed.append(_TOKEN_KV_PATTERN.sub(r"\1***", text))
+            continue
+        scrubbed.append(text)
+    return scrubbed
+
 
 # 文件 sink：时间 | 级别 | 位置 | 内容
 FILE_FORMAT = (
@@ -72,8 +108,8 @@ def configure_logging(
         diagnose=(console_level == "DEBUG"),
     )
 
-    # 运行命令与起始时间作为文件开头标记
-    cmd_text = " ".join(str(a) for a in run_command)
+    # 运行命令与起始时间作为文件开头标记（命令先脱敏，避免 token 明文落盘）
+    cmd_text = " ".join(scrub_sensitive_args(list(run_command)))
     logger.bind(run=True).info(f"=== RUN START === command: {cmd_text}")
     logger.bind(run=True).info(
         f"=== RUN START === started: {run_started_at.isoformat()}"

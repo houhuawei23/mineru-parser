@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import NoReturn
 
@@ -17,7 +18,11 @@ from mineru_parser.models.params import RunContext
 
 
 def resolve_subcommand_config(rc: RunContext, config_path: Path | None) -> RunContext:
-    """子命令上的 ``-c`` 重新加载配置（优先级见 :func:`load_config`）。"""
+    """子命令上的 ``-c`` 重新加载配置（优先级见 :func:`load_config`）。
+
+    新配置可能带不同的 ``api_rate_limit``：重建限速信号量，使其与新配置一致
+    （此时尚未开始任何解析，重建不涉及在途任务）。
+    """
     if config_path is None:
         return rc
     # 延迟导入避免循环
@@ -28,6 +33,7 @@ def resolve_subcommand_config(rc: RunContext, config_path: Path | None) -> RunCo
     except Exception as e:  # ConfigError
         print_error(str(e), quiet=rc.quiet)
         raise typer.Exit(1) from e
+    rc.rate_limiter = threading.Semaphore(rc.config.api_rate_limit)
     return rc
 
 

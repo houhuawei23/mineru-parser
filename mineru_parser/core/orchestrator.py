@@ -22,7 +22,7 @@ from mineru_parser.core.api_client import (
     poll_batch_result,
     upload_file_to_url,
 )
-from mineru_parser.core.http import get_session
+from mineru_parser.core.http import close_all_sessions, get_session
 from mineru_parser.engines.cache import (
     cache_group_dir,
     cache_zip_path,
@@ -226,21 +226,28 @@ def parse_pdf_via_api(
     return markdown
 
 
-def _clean_output_dir(
-    output_dir: Path, md_filename: str, images_dir_name: str = "images"
-) -> None:
-    """仅保留 ``xx.md`` 和 ``images/``，移除其他文件与目录。"""
-    keep = {md_filename, images_dir_name}
-    for item in output_dir.iterdir():
-        if item.name in keep:
-            continue
+def _publish_outputs(produced_dir: Path, output_dir: Path) -> None:
+    """将本轮产物（合并 md + images/）从本次运行的临时目录移动到最终输出目录。
+
+    数据安全约定：**只移动本轮生成的文件，绝不删除 ``output_dir`` 中的既有内容**。
+    - 目标中同名的 md 文件被覆盖（视为本轮产物的最新版本）；
+    - 目标已存在 ``images/`` 时仅逐文件合并覆盖（``dirs_exist_ok``），目录中
+      与本轮无关的用户文件原样保留；
+    - 其余既有文件/目录一律不动。
+    """
+    for item in produced_dir.iterdir():
+        dest = output_dir / item.name
         try:
             if item.is_dir():
-                shutil.rmtree(item, ignore_errors=True)
+                if dest.exists():
+                    shutil.copytree(item, dest, dirs_exist_ok=True)
+                else:
+                    shutil.move(str(item), str(dest))
             else:
-                item.unlink(missing_ok=True)
+                shutil.move(str(item), str(dest))
         except OSError as e:
-            logger.debug(f"清理输出目录时跳过 {item}: {e}")
+            logger.error(f"移动产物失败 {item} -> {dest}: {e}")
+            raise ParseError(f"无法写入输出目录 {output_dir}: {e}") from e
 
 
 def orchestrate_parse(
@@ -541,6 +548,8 @@ def _orchestrate_body(
                     failed += 1
                     if err and not first_error:
                         first_error = err
+        # 片段线程是一次性的：回收其线程本地 session，避免连接泄漏
+        close_all_sessions(exclude_current=True)
 
         if failed > 0:
             logger.error(
@@ -555,12 +564,16 @@ def _orchestrate_body(
         output_dir.mkdir(parents=True, exist_ok=True)
         if progress_callback is not None:
             progress_callback("merge", {})
+        # 合并到本次运行临时目录内的 staging 子目录，最后只把产物（md + images/）
+        # 移动进目标目录——绝不清理目标目录中既有的其他内容（防误删用户文件）。
+        merged_dir = temp_dir / "_merged"
+        merged_dir.mkdir(parents=True, exist_ok=True)
         merged = merge_markdown_parts(
             part_output_dirs,
-            output_dir,
+            merged_dir,
             output_md_name=md_name,
             images_dir_name=config.output_images_dir,
             part_md_name=config.part_md_name,
         )
-        _clean_output_dir(output_dir, md_name, config.output_images_dir)
+        _publish_outputs(merged_dir, output_dir)
         return merged

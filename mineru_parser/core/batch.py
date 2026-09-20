@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from loguru import logger
 
+from mineru_parser.core.http import close_all_sessions
 from mineru_parser.core.orchestrator import orchestrate_parse
 from mineru_parser.core.result import ParseResult
 from mineru_parser.errors import ParseError
@@ -70,5 +71,7 @@ def run_batch(
         futures = [ex.submit(process_one, i, p) for i, p in enumerate(tasks)]
         for fut in as_completed(futures):
             fut.result()  # 传播线程内未捕获异常
+    # 工作线程是一次性的：回收其线程本地 session（保留当前线程自己的）
+    close_all_sessions(exclude_current=True)
 
     return [r for r in results if r is not None]

@@ -104,3 +104,51 @@ def test_summary_and_reset_failed(tmp_path: Path) -> None:
         reset = state.reset_failed()
         assert reset == 1
         assert state.get_job("/x/b.pdf").status is JobStatus.PENDING
+
+
+# ==================== P1-9：损坏状态库恢复与非法状态 ====================
+
+
+def test_corrupt_state_db_quarantined_and_rebuilt(tmp_path: Path) -> None:
+    """损坏的 SQLite 文件：构造器不崩，坏文件隔离为 .bak，重建后可正常使用。"""
+    state_file = tmp_path / "state.db"
+    state_file.write_bytes(b"this is definitely not a sqlite database" * 10)
+
+    with BatchStateManager(state_file) as state:
+        # .bak 隔离文件存在且保留原坏内容
+        bak = tmp_path / "state.db.bak"
+        assert bak.exists()
+        assert b"this is definitely not a sqlite database" in bak.read_bytes()
+        # 重建后的库可正常读写
+        state.create_job("/x/rebuilt.pdf")
+        job = state.get_job("/x/rebuilt.pdf")
+        assert job is not None
+        assert job.status is JobStatus.PENDING
+
+
+def test_corrupt_state_db_unknown_status_treated_as_pending(tmp_path: Path) -> None:
+    """库中存在非法状态字符串：get_job 不抛 ValueError，按 pending 处理。"""
+    import sqlite3
+
+    state_file = tmp_path / "state.db"
+    with BatchStateManager(state_file) as state:
+        state.create_job("/x/weird.pdf")
+        with state._get_connection() as conn:
+            conn.execute(
+                "UPDATE batch_jobs SET status = 'weird_status' WHERE file_path = ?",
+                ("/x/weird.pdf",),
+            )
+            conn.commit()
+
+    # 直接用 sqlite3 检查确实写入了非法值
+    with sqlite3.connect(str(state_file)) as conn:
+        row = conn.execute(
+            "SELECT status FROM batch_jobs WHERE file_path = '/x/weird.pdf'"
+        ).fetchone()
+    assert row[0] == "weird_status"
+
+    # 重新打开：非法状态不再裸崩
+    with BatchStateManager(state_file) as state:
+        job = state.get_job("/x/weird.pdf")
+        assert job is not None
+        assert job.status is JobStatus.PENDING

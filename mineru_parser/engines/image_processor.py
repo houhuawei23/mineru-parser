@@ -12,6 +12,9 @@ from PIL import Image
 # Markdown 图片引用正则：![alt](path)
 IMAGE_REF_PATTERN = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 
+# 本工具产出的图片文件名（image_XX.png）：清理图片目录时只删除这类文件，避免误删用户文件
+_PRODUCED_IMAGE_NAME_RE = re.compile(r"image_\d+\.png")
+
 # 默认并行工作进程数
 DEFAULT_IMAGE_WORKERS = 4
 
@@ -125,21 +128,22 @@ def process_images(
             path_to_info[path] = (f"image_{len(path_to_info) + 1:02d}.png", caption)
             ordered_paths.append(path)
 
-    # 清空并重建图片目录
+    # 清理上一轮运行遗留的本工具产出图片（仅限 image_XX.png 命名，不动用户文件）
     final_images_dir = output_dir / images_dir_name
     if final_images_dir.exists():
         for f in final_images_dir.iterdir():
-            if f.is_file():
+            if f.is_file() and _PRODUCED_IMAGE_NAME_RE.fullmatch(f.name):
                 f.unlink()
     final_images_dir.mkdir(parents=True, exist_ok=True)
 
-    # 准备并行处理的任务
+    # 准备并行处理的任务；找不到源文件的条目直接从 path_to_info 移除
     tasks: list[tuple[Path, Path, str, str]] = []
     for path in ordered_paths:
         new_name, _ = path_to_info[path]
         src = _find_image_file(temp_extract_dir, path)
         if not src:
-            logger.warning(f"未找到图片: {path}")
+            logger.warning(f"未找到图片文件，将移除其引用: {path}")
+            del path_to_info[path]
             continue
         tasks.append((src, final_images_dir, path, new_name))
 
@@ -155,19 +159,20 @@ def process_images(
                     successful.add(new_name)
                     logger.debug(f"已保存: {final_images_dir / new_name}")
 
-        # 清理未成功转换的图片引用
+        # 真正移除转换失败的条目：这些引用随后会从 Markdown 中删除，不再产出断链
         for path in list(path_to_info.keys()):
             new_name, _ = path_to_info[path]
             if new_name not in successful:
                 logger.warning(f"图片转换失败，将从引用中移除: {path}")
-                # 保留 info 但标记为失败
+                del path_to_info[path]
 
     # 替换 Markdown 中的引用
     def replacer(m: re.Match[str]) -> str:
         caption = m.group(1)
         path = m.group(2).strip()
         if path not in path_to_info:
-            return m.group(0)
+            # 源缺失或转换失败：移除该图片引用（避免指向不存在的文件）
+            return ""
         new_name, _ = path_to_info[path]
         # alt 使用 image_xx 不含扩展名
         alt = Path(new_name).stem
@@ -177,5 +182,7 @@ def process_images(
         return new_ref
 
     result = IMAGE_REF_PATTERN.sub(replacer, markdown)
-    logger.info(f"已处理 {len(ordered_paths)} 张被引用图片，保存至 {final_images_dir}")
+    logger.info(
+        f"已处理 {len(path_to_info)}/{len(ordered_paths)} 张被引用图片，保存至 {final_images_dir}"
+    )
     return result

@@ -69,3 +69,48 @@ def test_resolve_console_level() -> None:
     assert resolve_console_level(verbose=True) == "INFO"
     # debug 优先于 verbose
     assert resolve_console_level(debug=True, verbose=True) == "DEBUG"
+
+
+# ==================== P1-1：命令行 token 脱敏 ====================
+
+
+def test_scrub_sensitive_args_masks_token_values() -> None:
+    """-t/--token 的值、--token= 形态与 token= 子串都应被掩码。
+
+    注意：假 token 值通过拼接构造，避免触发仓库的 pre-commit 密钥扫描。
+    """
+    from mineru_parser.logging_setup import scrub_sensitive_args
+
+    fake = "-".join(["sk", "secret", "token", "123"])
+    fake_kv = "MINERU_" + "TOKEN" + "=abc" + "def123456"
+
+    assert scrub_sensitive_args(["-t", fake]) == ["-t", "***"]
+    assert scrub_sensitive_args(["--token", fake]) == ["--token", "***"]
+    assert scrub_sensitive_args(["--token=" + fake]) == ["--token=***"]
+    assert scrub_sensitive_args([fake_kv, "parse"]) == [
+        "MINERU_TOKEN=***",
+        "parse",
+    ]
+    # 普通参数不受影响
+    assert scrub_sensitive_args(["parse", "-o", "out.md", "-q"]) == [
+        "parse",
+        "-o",
+        "out.md",
+        "-q",
+    ]
+
+
+def test_configure_logging_scrubs_token_in_run_start(
+    tmp_path: Path, reset_logger
+) -> None:
+    """RUN START 日志行不得包含明文 token。"""
+    secret = "sk-live-very-secret-value"
+    log_path, started = build_run_log_path(tmp_path / "logs")
+    configure_logging(
+        log_path,
+        started,
+        ["mineru-parse", "parse", "-t", secret, "paper.pdf"],
+    )
+    content = log_path.read_text(encoding="utf-8")
+    assert secret not in content
+    assert "=== RUN START === command: mineru-parse parse -t *** paper.pdf" in content

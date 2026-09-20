@@ -164,11 +164,14 @@ def batch_cmd(
             n = state.reset_failed()
             console.print(f"[accent]已重置 {n} 个失败任务[/]")
 
+        # 无论是否 --resume 都回收上次崩溃遗留的 RUNNING 任务：
+        # 否则崩溃后不带 --resume 的重跑（以及 -f）会因 RUNNING 跳过逻辑永远漏掉这些文件。
+        # 仅回收超过 stale_running_hours 的陈旧记录，不会影响并行运行中的新鲜任务。
+        n_stale = state.reclaim_stale_running(cfg.batch_stale_running_hours)
+        if n_stale:
+            console.print(f"[warn]已回收 {n_stale} 个中断遗留任务，将重新处理[/]")
+
         if resume:
-            # 回收上次崩溃遗留的 RUNNING 任务，避免 --resume 永久跳过未完成文件
-            n_stale = state.reclaim_stale_running(cfg.batch_stale_running_hours)
-            if n_stale:
-                console.print(f"[warn]已回收 {n_stale} 个中断遗留任务，将重新处理[/]")
             summary = state.get_summary()
             if summary.get(JobStatus.COMPLETED.value, 0) or summary.get(
                 JobStatus.FAILED.value, 0

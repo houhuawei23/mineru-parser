@@ -16,6 +16,18 @@ from loguru import logger
 from mineru_parser.core.http import get_session
 from mineru_parser.errors import ParseError
 
+# 同一业务错误码连续出现的容忍次数：超过即判定为持续性错误，快速失败而非烧满 max_wait
+_POLL_SAME_CODE_LIMIT = 3
+# 轮询瞬态错误的退避上限（秒）：指数退避但封顶，避免静默空转过久
+_POLL_BACKOFF_CAP_S = 60
+
+
+def _transient_backoff(poll_interval: int | float, failures: int) -> float:
+    """轮询瞬态错误后的等待时长：``poll_interval`` 起步的指数退避，封顶 60s。"""
+    return min(
+        float(poll_interval) * (2 ** min(max(failures, 1) - 1, 6)), _POLL_BACKOFF_CAP_S
+    )
+
 
 def get_headers(token: str) -> dict[str, str]:
     """构造 MinerU API 请求头。"""
@@ -117,52 +129,91 @@ def poll_batch_result(
     """轮询批量任务结果，直到 ``state=done``。
 
     失败或超时抛出 :class:`ParseError`（携带服务端 ``err_msg``），成功返回结果 dict。
+
+    快速失败策略（避免对注定失败的任务静默烧满 ``max_wait``）：
+    - HTTP 401/403：Token 无效或无权限，立即失败；
+    - 同一业务错误码连续出现 :data:`_POLL_SAME_CODE_LIMIT` 次：判定为持续性错误，失败；
+    - 其余瞬态错误（非 200、非 JSON、网络异常）：按 :func:`_transient_backoff` 指数退避重试。
     """
     url = f"{base_url}/extract-results/batch/{batch_id}"
     _session = session or get_session()
     start = time.time()
     last_state = ""
+    transient_failures = 0
+    last_err_code = None
+    same_code_count = 0
     while time.time() - start < max_wait:
         try:
             resp = _session.get(url, headers=get_headers(token), timeout=timeout)
-            if resp.status_code != 200:
-                time.sleep(poll_interval)
-                continue
-            body = resp.json()
-            if body.get("code") != 0:
-                time.sleep(poll_interval)
-                continue
-            results = body.get("data", {}).get("extract_result", [])
-            if not results:
-                time.sleep(poll_interval)
-                continue
-            first = results[0]
-            state = first.get("state", "")
-            last_state = state
-            if state == "done":
-                zip_url = first.get("full_zip_url")
-                if zip_url:
-                    return first
-                logger.error("state=done 但无 full_zip_url")
-                raise ParseError("state=done 但返回结果缺少 full_zip_url")
-            if state == "failed":
-                err_msg = first.get("err_msg") or "未知原因"
-                logger.error(f"解析失败: {err_msg}")
-                raise ParseError(f"解析失败: {err_msg}")
-            progress = first.get("extract_progress", {})
-            poll_info: dict = {"state": state, "elapsed": time.time() - start}
-            if progress:
-                extracted = progress.get("extracted_pages")
-                total = progress.get("total_pages")
-                poll_info["extracted_pages"] = extracted
-                poll_info["total_pages"] = total
-                logger.debug(f"状态: {state}, {extracted or '?'}/{total or '?'}")
-            if progress_callback is not None:
-                progress_callback("poll", poll_info)
-            time.sleep(poll_interval)
         except requests.RequestException as e:
+            transient_failures += 1
             logger.warning(f"轮询异常: {e}")
-            time.sleep(poll_interval)
+            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            continue
+        if resp.status_code in (401, 403):
+            logger.error(f"鉴权失败: HTTP {resp.status_code}")
+            raise ParseError(
+                f"鉴权失败（HTTP {resp.status_code}）：Token 无效或无权限，请检查 api.token"
+            )
+        if resp.status_code != 200:
+            transient_failures += 1
+            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            continue
+        try:
+            body = resp.json()
+        except ValueError as e:
+            transient_failures += 1
+            logger.warning(f"轮询响应非 JSON: {e}")
+            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            continue
+        if body.get("code") != 0:
+            code = body.get("code")
+            if code == last_err_code:
+                same_code_count += 1
+            else:
+                last_err_code, same_code_count = code, 1
+            if same_code_count >= _POLL_SAME_CODE_LIMIT:
+                logger.error(
+                    f"轮询持续返回业务错误 code={code}, msg={body.get('msg')}"
+                    f"（连续 {same_code_count} 次）"
+                )
+                raise ParseError(
+                    f"轮询持续返回业务错误 code={code}, msg={body.get('msg')}"
+                    f"（连续 {same_code_count} 次）"
+                )
+            transient_failures += 1
+            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            continue
+        results = body.get("data", {}).get("extract_result", [])
+        if not results:
+            transient_failures += 1
+            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            continue
+        transient_failures = 0  # 健康响应：重置退避
+        first = results[0]
+        state = first.get("state", "")
+        last_state = state
+        if state == "done":
+            zip_url = first.get("full_zip_url")
+            if zip_url:
+                return first
+            logger.error("state=done 但无 full_zip_url")
+            raise ParseError("state=done 但返回结果缺少 full_zip_url")
+        if state == "failed":
+            err_msg = first.get("err_msg") or "未知原因"
+            logger.error(f"解析失败: {err_msg}")
+            raise ParseError(f"解析失败: {err_msg}")
+        progress = first.get("extract_progress", {})
+        poll_info: dict = {"state": state, "elapsed": time.time() - start}
+        if progress:
+            extracted = progress.get("extracted_pages")
+            total = progress.get("total_pages")
+            poll_info["extracted_pages"] = extracted
+            poll_info["total_pages"] = total
+            logger.debug(f"状态: {state}, {extracted or '?'}/{total or '?'}")
+        if progress_callback is not None:
+            progress_callback("poll", poll_info)
+        time.sleep(poll_interval)
     logger.error("轮询超时")
     raise ParseError(f"解析超时（等待 {max_wait}s，最后状态: {last_state or '未知'}）")
 
@@ -179,7 +230,8 @@ def download_zip(
     """下载 zip 内容，支持重试。
 
     SSL 行为：默认仅使用 ``verify=True``。仅当 ``allow_insecure_fallback=True`` 时，
-    才在 ``verify=True`` 的所有 header 变体失败后，降级尝试 ``verify=False``。
+    才在**最后一次尝试**中，于 ``verify=True`` 的所有 header 变体失败后降级尝试
+    ``verify=False``（避免同一轮重试内瞬时失败即接受未校验响应）。
     不再全局关闭 urllib3 警告——降级时会显式 ``logger.warning``。
     """
     _session = session or get_session()
@@ -187,7 +239,6 @@ def download_zip(
         get_headers(token),
         {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
     ]
-    verify_options = [True, False] if allow_insecure_fallback else [True]
     last_error: Exception | None = None
 
     for attempt in range(max_retries):
@@ -197,6 +248,12 @@ def download_zip(
             logger.info(f"下载重试 {attempt + 1}/{max_retries}，{wait:.1f}s 后重试...")
             time.sleep(wait)
 
+        # 不安全降级仅允许在最终一次尝试生效
+        final_attempt = attempt == max_retries - 1
+        verify_options = (
+            [True, False] if (allow_insecure_fallback and final_attempt) else [True]
+        )
+
         for verify_ssl in verify_options:
             for headers in header_variants:
                 try:
@@ -205,12 +262,13 @@ def download_zip(
                     )
                     if resp.status_code == 200:
                         if not verify_ssl:
-                            logger.warning("已通过关闭 SSL 校验完成下载")
+                            logger.warning(
+                                "已通过关闭 SSL 校验完成下载（仅最终尝试降级）"
+                            )
                         return resp.content
-                except (
-                    requests.exceptions.SSLError,
-                    requests.exceptions.ConnectionError,
-                ) as e:
+                except requests.RequestException as e:
+                    # 覆盖 SSLError/ConnectionError/ReadTimeout/RetryError 等，
+                    # 维持「失败返回 None」的契约，不让网络异常裸抛
                     last_error = e
     logger.error(f"下载 zip 失败（已重试 {max_retries} 次）: {last_error}")
     return None
