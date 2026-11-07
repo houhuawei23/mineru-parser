@@ -145,6 +145,8 @@ class MarkdownConfig(BaseModel):
     include_footnote: bool = True
     merge_paragraphs: bool = True
     inline_footnotes: bool = True
+    # 依据 zip 内 layout.json + origin.pdf 修复服务端 layout bbox 切边的图形
+    recrop_figures: bool = True
 
 
 # 旧名兼容

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from loguru import logger
 
+from mineru_parser.engines.figure_recrop import recrop_figures as _recrop_figures_in_dir
 from mineru_parser.engines.image_processor import process_images
 from mineru_parser.engines.json_parser import (
     content_list_json_to_markdown,
@@ -53,15 +54,19 @@ def regenerate_markdown_from_json(
     include_footnote: bool = True,
     merge_paragraphs: bool = True,
     inline_footnotes: bool = False,
+    recrop_figures: bool = True,
 ) -> str | None:
     """
     从已解压的 MinerU 解析目录中的 JSON 重新生成完整 Markdown。
 
     :param parsed_dir: 解析输出目录（含 layout.json、*_content_list.json 等）
     :param output_md: 可选，输出 md 路径，默认 parsed_dir/full.md
+    :param recrop_figures: 目录内含 layout.json + origin.pdf 时修复被切边图形
     :return: markdown 字符串，失败返回 None
     """
     content_list_json = find_content_list_json(parsed_dir)
+    if recrop_figures:
+        _recrop_figures_in_dir(parsed_dir)
     content_list_v2 = list(parsed_dir.rglob("content_list_v2.json"))
     markdown: str | None = None
 
@@ -164,17 +169,23 @@ def build_markdown_from_zip(
     inline_footnotes: bool = False,
     output_md_name: str = "full.md",
     images_dir_name: str = "images",
+    recrop_figures: bool = True,
 ) -> str | None:
     """
     从 zip 内容解压、提取 Markdown、复制图片。优先从 JSON 生成完整 Markdown。
 
     :param images_dir_name: 图片子目录名（相对 output_dir，单路径段）
+    :param recrop_figures: 依据 zip 内 layout.json + origin.pdf 修复被切边图形
     :return: markdown 字符串，失败返回 None
     """
     temp_extract_dir = extract_dir / "_temp_extract"
     try:
         with zipfile.ZipFile(io.BytesIO(zip_content), "r") as z:
             z.extractall(temp_extract_dir)
+
+        # 图形重裁剪：修复服务端 layout bbox 切边（仅处理贴边图形，其余不动）
+        if recrop_figures:
+            _recrop_figures_in_dir(temp_extract_dir)
 
         # 优先从 JSON 生成
         content_list_json = find_content_list_json(temp_extract_dir)

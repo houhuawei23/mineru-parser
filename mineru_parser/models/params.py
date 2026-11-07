@@ -51,6 +51,7 @@ class ParseParams:
     include_footnote: bool = True
     merge_paragraphs: bool = True
     inline_footnotes: bool = False
+    recrop_figures: bool = True
 
 
 @dataclass

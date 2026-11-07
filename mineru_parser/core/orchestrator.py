@@ -62,6 +62,7 @@ def parse_pdf_via_api(
     include_footnote: bool = True,
     merge_paragraphs: bool = True,
     inline_footnotes: bool = False,
+    recrop_figures: bool = True,
     cache_enabled: bool = True,
     cache_dir: Path | None = None,
     use_cache: bool = True,
@@ -100,6 +101,7 @@ def parse_pdf_via_api(
         include_footnote=include_footnote,
         merge_paragraphs=merge_paragraphs,
         inline_footnotes=inline_footnotes,
+        recrop_figures=recrop_figures,
         output_md_name=md_name,
         images_dir_name=config.output_images_dir,
     )
@@ -363,6 +365,7 @@ def orchestrate_parse(
             include_footnote=params.include_footnote,
             merge_paragraphs=params.merge_paragraphs,
             inline_footnotes=params.inline_footnotes,
+            recrop_figures=params.recrop_figures,
             cache_enabled=params.cache_enabled,
             cache_dir=cache_dir,
             use_cache=params.use_cache,
@@ -401,6 +404,7 @@ def _orchestrate_body(
     include_footnote: bool,
     merge_paragraphs: bool,
     inline_footnotes: bool,
+    recrop_figures: bool,
     cache_enabled: bool,
     cache_dir: Path | None,
     use_cache: bool,
@@ -425,6 +429,7 @@ def _orchestrate_body(
         include_footnote=include_footnote,
         merge_paragraphs=merge_paragraphs,
         inline_footnotes=inline_footnotes,
+        recrop_figures=recrop_figures,
     )
 
     # 缓存身份稳定后的开关：源哈希缺失（极端竞态）或显式关闭时不落盘缓存。

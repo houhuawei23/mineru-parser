@@ -109,6 +109,8 @@ ThreadPoolExecutor(batch_concurrency) → N × orchestrate_parse()
 
 **Markdown (engines/markdown.py)** — `build_markdown_from_zip()`, `regenerate_markdown_from_json()`, `merge_markdown_parts()`.
 
+**Figure Recrop (engines/figure_recrop.py)** — `recrop_figures()`: fixes figures clipped by MinerU's server-side layout-bbox crop (bleed figures). Detects content touching the bbox edge from `layout.json` + `*_origin.pdf` inside the result zip, re-renders an expanded region (bounded by neighboring blocks incl. nested captions), then white-trims inward with safety padding. Opt-out via `markdown.recrop_figures: false`; untouched figures stay byte-identical.
+
 **Image / Cache / State / JSON** (engines/) — engines; cache is keyed on source-PDF SHA256 + source page set (`compute_source_hash`/`describe_page_token`/`cache_zip_path`, grouped per source PDF), state is SQLite (WAL) with `try_start_job()` atomic claim.
 
 **Concurrency note**: there is NO global semaphore anymore. `RunContext.rate_limiter` (a `threading.Semaphore(cfg.api_rate_limit)`) is constructed once in `main_callback` and shared by `orchestrate_parse` (fragments) and `run_batch` (files).
@@ -209,6 +211,7 @@ Tests are in the `test/` directory using pytest:
 - `test_config.py`: Pydantic configuration loading & validation
 - `test_pdf_splitter.py`: PDF splitting and page spec parsing
 - `test_markdown.py`: Markdown generation
+- `test_figure_recrop.py`: Figure recrop (edge-touch detection, caption barrier, real-cache smoke)
 - `test_json_parser.py`: JSON parsing
 - `test_image_processor.py`: Image processing
 - `test_api.py`: Core HTTP transport (api_client) + connection pooling (http) + retries

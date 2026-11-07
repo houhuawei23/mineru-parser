@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **图形重裁剪（`markdown.recrop_figures`，默认开启）**：MinerU 服务端按 layout
+  bbox（被钳制到正文栏宽）渲染 image/chart/table 图片，「出血式」排版的图形
+  （箭头、色块延伸到栏外）会被切边。现依据 zip 内 `layout.json`（pt 坐标 bbox +
+  嵌套 caption 子块）与 `*_origin.pdf` 本地修复：
+  1. 按原 bbox 渲染并检测「内容贴边」（边界带非白像素占比超阈值，疑似被切）；
+  2. 贴边时以更大区域重渲染——每侧扩张受相邻 block（含内嵌 caption）与页面
+     边界约束，绝不侵入 caption/正文；
+  3. 白边内收到真实内容边界后回补安全 padding（最终框 = 内容 bbox + padding，
+     只可能多留白，绝不切内容）。
+  未贴边图形保持字节不变；`from-json` 目录含 layout.json + origin.pdf 时同样
+  生效。新增 `engines/figure_recrop.py` 与 `test/test_figure_recrop.py`。
+
 ## v2.2.1 (2026-10-29)
 
 ### Changed

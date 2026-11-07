@@ -70,6 +70,11 @@ markdown:
   include_footnote: true
   merge_paragraphs: true
   inline_footnotes: true
+  # 图形重裁剪：MinerU 服务端按 layout bbox（钳制到正文栏宽）渲染图片，
+  # 「出血式」图形（箭头延伸到栏外）会被切边。开启后依据 zip 内 layout.json +
+  # origin.pdf 本地检测「内容贴边」并以更大区域重渲染 + 白边内收（只多留白，
+  # 绝不切内容）。设为 false 关闭。
+  recrop_figures: true
 
 # ==================== 输出与路径 ====================
 output:

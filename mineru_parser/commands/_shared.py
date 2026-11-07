@@ -76,4 +76,5 @@ def build_md_options(
         and not rc.no_merge_paragraphs,
         "inline_footnotes": cfg.markdown.inline_footnotes
         and not rc.no_inline_footnotes,
+        "recrop_figures": cfg.markdown.recrop_figures,
     }
