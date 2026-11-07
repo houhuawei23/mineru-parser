@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- **`validate_pdf` 拦截截断 PDF**：新版 pymupdf 会静默「修复」截断文件并报告
+  页数 ≥ 1，导致「打开 + 页数」检查对截断文件失效。新增尾部 1024 字节
+  `%%EOF` 检查（完整 PDF 必有），截断文件在预检阶段即报
+  「不是有效的 PDF 文件（结尾缺少 %%EOF，可能被截断）」。
+
 ### Added
 
 - **图形重裁剪（`markdown.recrop_figures`，默认开启）**：MinerU 服务端按 layout

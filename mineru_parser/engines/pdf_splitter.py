@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -168,7 +169,9 @@ def validate_pdf(pdf_path: Path) -> str | None:
     """
     预检 PDF 文件有效性：有效返回 ``None``，否则返回中文错误信息。
 
-    依次检查：文件存在且非空 → 前 1024 字节含 ``%PDF`` 头 → 能打开且页数 > 0。
+    依次检查：文件存在且非空 → 前 1024 字节含 ``%PDF`` 头 → 尾部 1024 字节含
+    ``%%EOF``（截断文件必然缺失；新版 pymupdf 会静默「修复」截断文件并报告
+    页数，不能只靠能否打开来判断）→ 能打开且页数 > 0。
     供命令层在任何网络调用前拦截损坏/伪装成 .pdf 的文件（如反爬站点返回的 HTML）。
     """
     if not pdf_path.exists():
@@ -186,6 +189,18 @@ def validate_pdf(pdf_path: Path) -> str | None:
         return f"无法读取文件: {pdf_path}（{e}）"
     if b"%PDF" not in head:
         return f"不是有效的 PDF 文件（缺少 %PDF 头，可能是 HTML 或其他伪装内容）: {pdf_path}"
+
+    # 截断检测：完整 PDF 以 %%EOF 结束。放在打开检查之前——新版 pymupdf
+    # 能「修复」截断文件并报告页数 >= 1，仅靠打开检查对其失效。
+    try:
+        size = pdf_path.stat().st_size
+        with open(pdf_path, "rb") as f:
+            f.seek(max(0, size - 1024))
+            tail = f.read()
+    except OSError as e:
+        return f"无法读取文件: {pdf_path}（{e}）"
+    if b"%%EOF" not in tail:
+        return f"不是有效的 PDF 文件（结尾缺少 %%EOF，可能被截断）: {pdf_path}"
 
     try:
         if _HAS_FITZ:
