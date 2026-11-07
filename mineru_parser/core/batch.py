@@ -22,7 +22,7 @@ from mineru_parser.models.params import ParseParams, RunContext
 def run_batch(
     tasks: list[ParseParams],
     ctx: RunContext,
-    batch_concurrency: int = 1,
+    batch_concurrency: int = 3,
     on_complete=None,
 ) -> list[ParseResult]:
     """并发处理多个 PDF。

@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.2.1 (2026-10-29)
+
+### Changed
+
+- **`batch.batch_concurrency` 默认 1 → 3**：实测批量 5 篇论文顺序处理耗时 25 分钟
+  （单篇约 5 分钟，瓶颈在远端 VLM API 推理），并发 3 可约 3 倍提速。
+  总在途 API 调用仍受 `split.api_rate_limit`（默认 5）全局信号量约束，
+  多文件并发与分片并发共享配额，默认值 3 不会触发 API 限流。
+  需要旧行为时设 `--concurrency 1` 或配置文件中改回 `batch_concurrency: 1`。
+- 同步修改三处默认值：`default_config.yml`、`BatchConfig` 模型默认、
+  `run_batch()` 签名默认，行为一致。
+
 ## v2.2.0 (2026-09-15)
 
 基于批量下载论文实战复盘（download-papers-playbook §四）的四阶段改进。

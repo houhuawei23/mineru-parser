@@ -172,7 +172,7 @@ class BatchConfig(BaseModel):
 
     include_pattern: str = "*.pdf"
     exclude_pattern: str = ""
-    batch_concurrency: int = 1
+    batch_concurrency: int = 3
     # --resume 时 RUNNING 状态超过该时长视为进程崩溃遗留，自动回收为可重试
     stale_running_hours: float = 6.0
 

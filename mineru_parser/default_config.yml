@@ -89,7 +89,9 @@ batch:
   exclude_pattern: ""
   # 批量并发文件数：同时处理的 PDF 文件数。1=顺序处理（传统行为），>1=并发处理。
   # 每个文件可能自身又切分为多个片段（由 api_rate_limit 控制总并发 API 调用数）。
-  batch_concurrency: 1
+  # 自 v2.2.1 起默认 3：实测顺序处理单篇约 5 分钟，3 并发约 3 倍提速；
+  # 总在途 API 调用仍受 api_rate_limit（默认 5）约束，不会超限。
+  batch_concurrency: 3
 
 # ==================== PDF 下载（URL/arXiv） ====================
 pdf_download:

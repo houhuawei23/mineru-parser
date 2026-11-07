@@ -8,7 +8,7 @@ MinerU PDF 解析器：将 PDF 解析为 Markdown，支持页眉、页脚、页�
 - config: 配置加载
 """
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 
 from mineru_parser.core.batch import run_batch
 from mineru_parser.core.orchestrator import orchestrate_parse, parse_pdf_via_api

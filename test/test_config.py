@@ -19,7 +19,7 @@ def test_load_config_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     assert cfg.max_workers == 20
     assert cfg.target_chunk_pages == 0
     assert cfg.api_rate_limit == 5
-    assert cfg.batch_concurrency == 1
+    assert cfg.batch_concurrency == 3
 
 
 def test_load_config_explicit_missing_raises() -> None:
