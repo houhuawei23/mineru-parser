@@ -3,6 +3,10 @@
 一个面向本地工作流的 Python CLI：调用 MinerU API 解析 PDF，并输出结构化 Markdown。
 支持单文件、批量处理、按页解析、结果缓存、自动分片（大文件/大页数）、断点续传以及从 JSON 再生 Markdown。
 
+> 文档导航：规则与不变式见 [`CONVENTIONS.md`](CONVENTIONS.md)（冲突以它为准）；AI 协作入口见
+> [`AGENTS.md`](AGENTS.md)（原 `CLAUDE.md` 已改名）；版本历史见 [`CHANGELOG.md`](CHANGELOG.md)；
+> MinerU 官方接口参考见 `api-docs.md` / `api-docs-new.md`。
+
 ## 功能特性
 
 - 解析本地 PDF 或 arXiv URL 到 Markdown
