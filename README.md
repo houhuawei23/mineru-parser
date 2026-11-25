@@ -216,13 +216,7 @@ mineru-parse from-json --help
 
 ## 配置说明
 
-配置加载优先级（后者覆盖前者）：
-
-1. `mineru_parser/default_config.yml`
-2. 当前目录 `config.yml`
-3. 环境变量（如 `MINERU_TOKEN`）
-4. 命令行 `-c/--config` 指定文件
-5. 命令行 `-t/--token`（仅 token）
+配置加载优先级（后者覆盖前者）的完整规则见 `CONVENTIONS.md` §3，此处不重复。
 
 ### 关键配置项
 
