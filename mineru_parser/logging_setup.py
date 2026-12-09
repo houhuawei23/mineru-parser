@@ -18,8 +18,10 @@ from pathlib import Path
 
 from loguru import logger
 
-# 命令行中的敏感参数模式：-t/--token 的值、任意 ``token=<值>`` 形态
+# 命令行中的敏感参数模式：-t/--token 的值（含 -tVALUE、-t=VALUE、--token=VALUE）、
+# 任意 ``token=<值>`` 形态
 _TOKEN_FLAG_PATTERN = re.compile(r"^(-t|--token)$", re.IGNORECASE)
+_TOKEN_SHORT_ATTACHED_PATTERN = re.compile(r"^(-t)(=?)(.+)$", re.IGNORECASE)
 _TOKEN_KV_PATTERN = re.compile(r"(token=)(\S+)", re.IGNORECASE)
 _MASKED = "***"
 
@@ -28,7 +30,7 @@ def scrub_sensitive_args(run_command: list[str]) -> list[str]:
     """清洗命令行参数中的敏感值（API Token），避免明文落入日志文件。
 
     - ``-t <值>`` / ``--token <值>``：值替换为 ``***``，参数名保留；
-    - ``--token=<值>``：整段替换为 ``--token=***``；
+    - ``-t<值>`` / ``-t=<值>`` / ``--token=<值>``：值部分掩码（Click 接受连写形式）；
     - 任意参数中的 ``token=<值>`` 子串（如环境变量前缀）：值部分掩码。
     """
     scrubbed: list[str] = []
@@ -45,6 +47,10 @@ def scrub_sensitive_args(run_command: list[str]) -> list[str]:
             continue
         if text.lower().startswith("--token="):
             scrubbed.append("--token=***")
+            continue
+        m = _TOKEN_SHORT_ATTACHED_PATTERN.match(text)
+        if m:
+            scrubbed.append(f"-t{m.group(2)}***")
             continue
         if "token=" in text.lower():
             scrubbed.append(_TOKEN_KV_PATTERN.sub(r"\1***", text))
@@ -73,7 +79,12 @@ def build_run_log_path(log_root: Path | None = None) -> tuple[Path, datetime]:
     root = Path(log_root).expanduser() if log_root else DEFAULT_LOG_DIR
     day_dir = root / started.strftime("%Y-%m-%d")
     day_dir.mkdir(parents=True, exist_ok=True)
-    log_path = day_dir / started.strftime("%Y-%m-%d_%H%M%S.log")
+    base = started.strftime("%Y-%m-%d_%H%M%S")
+    log_path = day_dir / f"{base}.log"
+    suffix = 1
+    while log_path.exists():  # 同一秒内多次运行不共用日志文件
+        log_path = day_dir / f"{base}_{suffix}.log"
+        suffix += 1
     return log_path, started
 
 
@@ -105,7 +116,8 @@ def configure_logging(
         level=console_level,
         format=CONSOLE_FORMAT,
         backtrace=True,
-        diagnose=(console_level == "DEBUG"),
+        # diagnose 会打印异常帧的局部变量（token 等敏感值），任何级别都不开启
+        diagnose=False,
     )
 
     # 运行命令与起始时间作为文件开头标记（命令先脱敏，避免 token 明文落盘）

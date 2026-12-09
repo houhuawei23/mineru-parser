@@ -1,4 +1,6 @@
 # 用户配置示例（可复制为 config.yml）
+# 只需写要覆盖 mineru_parser/default_config.yml 的项，未写的沿用默认值。
+# 优先级（后者覆盖前者）：default_config.yml < ./config.yml < MINERU_TOKEN < -c 文件 < -t
 # cp config.example.yml config.yml
 
 api:
@@ -11,6 +13,11 @@ markdown:
   include_footer: false
   include_page_number: false
   include_footnote: true
+  recrop_figures: true
 
 split:
-  page_limit: 100
+  page_limit: 50
+  api_rate_limit: 5
+
+batch:
+  batch_concurrency: 3

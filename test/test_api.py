@@ -730,3 +730,163 @@ class TestPollFailFast:
         assert _transient_backoff(10, 4) == _POLL_BACKOFF_CAP_S
         assert _transient_backoff(10, 100) == _POLL_BACKOFF_CAP_S
         assert _transient_backoff(0.01, 10) <= _POLL_BACKOFF_CAP_S
+
+    def test_same_code_counter_resets_after_healthy_poll(self) -> None:
+        """错误码连续计数在健康轮询后重置：非连续错误不应快速失败。"""
+
+        def resp(payload):
+            m = Mock()
+            m.status_code = 200
+            m.json.return_value = payload
+            return m
+
+        err = {"code": 5001, "msg": "内部错误"}
+        healthy = {"code": 0, "data": {"extract_result": [{"state": "running"}]}}
+        done = {
+            "code": 0,
+            "data": {"extract_result": [{"state": "done", "full_zip_url": "http://z"}]},
+        }
+        # 5001, 5001, 健康, 5001, 5001, done：若计数不重置，第 5 次响应就会快速失败
+        mock_session = Mock()
+        mock_session.get.side_effect = [
+            resp(err),
+            resp(err),
+            resp(healthy),
+            resp(err),
+            resp(err),
+            resp(done),
+        ]
+
+        with patch("mineru_parser.core.api_client.time.sleep"):
+            result = poll_batch_result(
+                token="t",
+                base_url="https://api.example.com",
+                batch_id="b",
+                poll_interval=10,
+                max_wait=1200,
+                timeout=30,
+                session=mock_session,
+            )
+        assert result["full_zip_url"] == "http://z"
+
+    def test_transient_backoff_never_below_poll_interval(self) -> None:
+        """poll_interval 大于封顶值时，退避不应小于正常轮询间隔。"""
+        from mineru_parser.core.api_client import _transient_backoff
+
+        assert _transient_backoff(120, 1) >= 120
+        assert _transient_backoff(120, 6) >= 120
+
+    def test_download_zero_retries_still_attempts_once(self) -> None:
+        """download.max_retries=0 也应至少尝试一次，而不是直接返回 None。"""
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.content = b"zip-bytes"
+        mock_session = Mock()
+        mock_session.get.return_value = mock_response
+
+        result = download_zip(
+            "https://x/result.zip",
+            "t",
+            timeout=10,
+            max_retries=0,
+            retry_wait_cap=5,
+            session=mock_session,
+        )
+        assert result == b"zip-bytes"
+        assert mock_session.get.call_count == 1
+
+    def test_download_403_fails_without_retry(self) -> None:
+        """下载鉴权失败（签名过期）：一次即失败，不空转重试。"""
+        mock_response = Mock()
+        mock_response.status_code = 403
+        mock_session = Mock()
+        mock_session.get.return_value = mock_response
+
+        result = download_zip(
+            "https://x/result.zip",
+            "t",
+            timeout=10,
+            max_retries=3,
+            retry_wait_cap=1,
+            session=mock_session,
+        )
+        assert result is None
+        assert mock_session.get.call_count == 1
+
+
+class TestMalformedApiResponses:
+    """畸形 API 响应：不得裸抛 AttributeError/KeyError。"""
+
+    def _resp(self, payload):
+        m = Mock()
+        m.status_code = 200
+        m.json.return_value = payload
+        return m
+
+    def test_apply_non_object_json_returns_none(self) -> None:
+        session = Mock()
+        session.post.return_value = self._resp([1, 2, 3])
+        assert (
+            apply_upload_urls("t", "https://x", "a.pdf", "vlm", 10, session=session)
+            is None
+        )
+
+    def test_apply_data_null_returns_none(self) -> None:
+        session = Mock()
+        session.post.return_value = self._resp({"code": 0, "data": None})
+        assert (
+            apply_upload_urls("t", "https://x", "a.pdf", "vlm", 10, session=session)
+            is None
+        )
+
+    def test_apply_file_urls_not_list_returns_none(self) -> None:
+        session = Mock()
+        session.post.return_value = self._resp(
+            {"code": 0, "data": {"batch_id": "b", "file_urls": "http://u"}}
+        )
+        assert (
+            apply_upload_urls("t", "https://x", "a.pdf", "vlm", 10, session=session)
+            is None
+        )
+
+    def test_poll_data_null_retries_then_succeeds(self) -> None:
+        session = Mock()
+        session.get.side_effect = [
+            self._resp({"code": 0, "data": None}),
+            self._resp(
+                {
+                    "code": 0,
+                    "data": {
+                        "extract_result": [
+                            {"state": "done", "full_zip_url": "http://z"}
+                        ]
+                    },
+                }
+            ),
+        ]
+        with patch("mineru_parser.core.api_client.time.sleep"):
+            result = poll_batch_result(
+                "t", "https://x", "b", 10, 1200, 30, session=session
+            )
+        assert result["full_zip_url"] == "http://z"
+
+    def test_poll_null_result_item_retries(self) -> None:
+        session = Mock()
+        session.get.side_effect = [
+            self._resp({"code": 0, "data": {"extract_result": [None]}}),
+            self._resp(
+                {
+                    "code": 0,
+                    "data": {
+                        "extract_result": [
+                            {"state": "done", "full_zip_url": "http://z"}
+                        ]
+                    },
+                }
+            ),
+        ]
+        with patch("mineru_parser.core.api_client.time.sleep"):
+            result = poll_batch_result(
+                "t", "https://x", "b", 10, 1200, 30, session=session
+            )
+        assert result["full_zip_url"] == "http://z"

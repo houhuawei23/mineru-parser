@@ -302,10 +302,12 @@ class TestSaveToCache:
         """原子写入：成功后不残留 .tmp 临时文件，覆盖旧内容完整生效。"""
         cache_file = tmp_path / "cache" / "vlm" / "doc_00000000" / "full.zip"
         save_to_cache(cache_file, make_zip_bytes(b"old"))
-        save_to_cache(cache_file, make_zip_bytes(b"new"))
+        new_content = make_zip_bytes(b"new")
+        save_to_cache(cache_file, new_content)
         leftovers = list(cache_file.parent.glob(".*.tmp"))
         assert leftovers == []
-        assert get_cached_zip(cache_file) == make_zip_bytes(b"new")
+        # 与写入时的字节比较（重新生成 zip 含 DOS 时间戳，跨秒会不等）
+        assert get_cached_zip(cache_file) == new_content
 
     def test_failed_write_keeps_old_content(self, tmp_path: Path, monkeypatch) -> None:
         """写入中途失败（os.replace 抛错）：旧缓存完好，无临时文件残留。"""
@@ -316,7 +318,7 @@ class TestSaveToCache:
         def boom(src, dst):
             raise OSError("simulated crash")
 
-        monkeypatch.setattr("mineru_parser.engines.cache.os.replace", boom)
+        monkeypatch.setattr("mineru_parser.engines.fs.os.replace", boom)
         assert save_to_cache(cache_file, make_zip_bytes(b"broken")) is None
         assert cache_file.read_bytes() == old_content
         assert list(cache_file.parent.glob(".*.tmp")) == []

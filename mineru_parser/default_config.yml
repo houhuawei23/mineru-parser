@@ -97,6 +97,8 @@ batch:
   # 自 v2.2.1 起默认 3：实测顺序处理单篇约 5 分钟，3 并发约 3 倍提速；
   # 总在途 API 调用仍受 api_rate_limit（默认 5）约束，不会超限。
   batch_concurrency: 3
+  # --resume 时 RUNNING 超过该时长视为进程崩溃遗留，自动回收为可重试（小时）
+  stale_running_hours: 6
 
 # ==================== PDF 下载（URL/arXiv） ====================
 pdf_download:
@@ -105,7 +107,5 @@ pdf_download:
 
 # ==================== 配置加载 ====================
 config:
-  # 默认配置文件名（项目必须包含此文件）
-  default_filename: "default_config.yml"
   # Token 环境变量名
   env_token_var: "MINERU_TOKEN"

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -35,7 +35,8 @@ class ParseParams:
     file_size_limit_mb: float | None = None
     page_limit: int | None = None
     max_workers: int | None = None
-    target_chunk_pages: int = 0
+    # None = 从 config 取默认；0 = 显式关闭自适应分片（覆盖 config 的非零值）
+    target_chunk_pages: int | None = None
 
     cache_enabled: bool = True
     cache_dir: Path | None = None
@@ -66,10 +67,11 @@ class RunContext:
     rate_limiter: threading.Semaphore
     log_path: Path
     run_started_at: datetime
+    # 主命令 -c 指定的配置文件；子命令 -c 在其之上叠加
+    cli_config_path: Path | None = None
     force: bool = False
     no_cache: bool = False
     no_merge_paragraphs: bool = False
     no_inline_footnotes: bool = False
     dry_run: bool = False
     quiet: bool = False
-    extra: dict = field(default_factory=dict)

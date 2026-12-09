@@ -233,3 +233,43 @@ def test_merge_markdown_parts_atomic_write(tmp_path: Path) -> None:
     merge_markdown_parts([part], out)
     assert (out / "full.md").exists()
     assert list(out.glob(".*.tmp")) == []
+
+
+def test_merge_markdown_parts_missing_part_md_raises(tmp_path: Path) -> None:
+    """片段目录缺少 md：内部不一致，必须报错而不是静默合并出缺内容的文档。"""
+    import pytest
+
+    from mineru_parser.engines.markdown import merge_markdown_parts
+
+    good = tmp_path / "p0"
+    good.mkdir()
+    (good / "full.md").write_text("AAA", encoding="utf-8")
+    bad = tmp_path / "p1"
+    bad.mkdir()  # 无 full.md
+
+    with pytest.raises(FileNotFoundError, match="片段缺少"):
+        merge_markdown_parts([good, bad], tmp_path / "out")
+    assert not (tmp_path / "out" / "full.md").exists()
+
+
+def test_build_markdown_does_not_delete_user_temp_extract_dir(tmp_path: Path) -> None:
+    """输出目录中用户已存在的 _temp_extract/ 绝不能被本次运行删除。"""
+    import io
+    import zipfile
+
+    from mineru_parser.engines.markdown import build_markdown_from_zip
+
+    out = tmp_path / "out"
+    user_dir = out / "_temp_extract"
+    user_dir.mkdir(parents=True)
+    (user_dir / "user_data.txt").write_text("keep me", encoding="utf-8")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("full.md", "# hello")
+    md = build_markdown_from_zip(buf.getvalue(), out, out)
+
+    assert md is not None
+    assert (user_dir / "user_data.txt").read_text(encoding="utf-8") == "keep me"
+    # 本次运行的临时解压目录已清理（没有 .mineru_extract_* 残留）
+    assert list(out.glob(".mineru_extract_*")) == []

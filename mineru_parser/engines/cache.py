@@ -15,16 +15,15 @@
 """
 
 import hashlib
-import io
-import os
 import re
-import tempfile
-import zipfile
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from loguru import logger
+
+from mineru_parser.engines.archives import is_valid_zip
+from mineru_parser.engines.fs import atomic_write_bytes
 
 if TYPE_CHECKING:
     from mineru_parser.models.config import RootConfig
@@ -180,15 +179,6 @@ def write_source_marker(group_dir: Path, source_pdf: Path) -> None:
         logger.debug(f"写入 source.txt 失败（忽略）: {e}")
 
 
-def _is_valid_zip(content: bytes) -> bool:
-    """校验字节串是否为结构完整的 zip（打开中央目录并做全量 CRC 校验）。"""
-    try:
-        with zipfile.ZipFile(io.BytesIO(content)) as zf:
-            return zf.testzip() is None
-    except (zipfile.BadZipFile, OSError, EOFError):
-        return False
-
-
 def get_cached_zip(cache_file: Path) -> bytes | None:
     """
     从给定缓存文件读取已解析的 zip 内容。
@@ -205,7 +195,7 @@ def get_cached_zip(cache_file: Path) -> bytes | None:
         except OSError as e:
             logger.warning(f"读取缓存失败: {e}")
             return None
-        if not _is_valid_zip(content):
+        if not is_valid_zip(content):
             logger.warning(f"缓存文件已损坏（将删除并在本次重新解析）: {cache_file}")
             try:
                 cache_file.unlink(missing_ok=True)
@@ -228,25 +218,10 @@ def save_to_cache(cache_file: Path, zip_content: bytes) -> Path | None:
     :param zip_content: zip 字节内容
     :return: 缓存文件路径，失败返回 None
     """
-    tmp_path: Path | None = None
     try:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=cache_file.parent, prefix=f".{cache_file.name}.", suffix=".tmp"
-        )
-        tmp_path = Path(tmp_name)
-        with os.fdopen(fd, "wb") as f:
-            f.write(zip_content)
-        os.replace(tmp_path, cache_file)
-        tmp_path = None  # 已被 replace 消费
+        atomic_write_bytes(cache_file, zip_content)
         logger.debug(f"已写入缓存: {cache_file}")
         return cache_file
     except OSError as e:
         logger.warning(f"写入缓存失败: {e}")
         return None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass

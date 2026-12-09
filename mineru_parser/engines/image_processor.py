@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -10,10 +13,11 @@ from loguru import logger
 from PIL import Image
 
 # Markdown 图片引用正则：![alt](path)
-IMAGE_REF_PATTERN = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+# 路径允许一层成对括号（如 images/fig(1).jpg），避免在第一个 ')' 处截断。
+IMAGE_REF_PATTERN = re.compile(r"!\[([^\]]*)\]\(((?:[^()]|\([^()]*\))+)\)")
 
 # 本工具产出的图片文件名（image_XX.png）：清理图片目录时只删除这类文件，避免误删用户文件
-_PRODUCED_IMAGE_NAME_RE = re.compile(r"image_\d+\.png")
+PRODUCED_IMAGE_NAME_RE = re.compile(r"image_\d+\.png")
 
 # 默认并行工作进程数
 DEFAULT_IMAGE_WORKERS = 4
@@ -78,21 +82,6 @@ def _find_image_file(temp_extract_dir: Path, img_path: str) -> Path | None:
     return None
 
 
-def _convert_to_png(src: Path, dest: Path) -> bool:
-    """将图片转为 PNG 格式保存。"""
-    try:
-        img = Image.open(src)
-        if img.mode in ("RGBA", "P"):
-            img = img.convert("RGBA")
-        else:
-            img = img.convert("RGB")
-        img.save(dest, "PNG")
-        return True
-    except Exception as e:
-        logger.warning(f"图片转换失败 {src}: {e}")
-        return False
-
-
 def process_images(
     markdown: str,
     temp_extract_dir: Path,
@@ -128,13 +117,7 @@ def process_images(
             path_to_info[path] = (f"image_{len(path_to_info) + 1:02d}.png", caption)
             ordered_paths.append(path)
 
-    # 清理上一轮运行遗留的本工具产出图片（仅限 image_XX.png 命名，不动用户文件）
     final_images_dir = output_dir / images_dir_name
-    if final_images_dir.exists():
-        for f in final_images_dir.iterdir():
-            if f.is_file() and _PRODUCED_IMAGE_NAME_RE.fullmatch(f.name):
-                f.unlink()
-    final_images_dir.mkdir(parents=True, exist_ok=True)
 
     # 准备并行处理的任务；找不到源文件的条目直接从 path_to_info 移除
     tasks: list[tuple[Path, Path, str, str]] = []
@@ -147,24 +130,54 @@ def process_images(
             continue
         tasks.append((src, final_images_dir, path, new_name))
 
-    # 并行处理图片转换
+    successful: set[str] = set()
     if tasks:
-        workers = max_workers or DEFAULT_IMAGE_WORKERS
-        successful: set[str] = set()
+        # 先转换到同目录的 staging 区，全部成功后再原子搬入正式目录：
+        # 中途失败/崩溃不会先删掉上一轮可用图片。
+        staging_dir = Path(tempfile.mkdtemp(dir=output_dir, prefix=".images_staging_"))
+        try:
+            workers = min(max_workers or DEFAULT_IMAGE_WORKERS, len(tasks))
+            staged_tasks = [
+                (src, staging_dir, path, new_name) for src, _d, path, new_name in tasks
+            ]
+            with ProcessPoolExecutor(max_workers=workers) as executor:
+                results = executor.map(_convert_single_image, staged_tasks)
+                for new_name, success in results:
+                    if success:
+                        successful.add(new_name)
+                        logger.debug(f"已保存: {final_images_dir / new_name}")
 
-        with ProcessPoolExecutor(max_workers=workers) as executor:
-            results = executor.map(_convert_single_image, tasks)
-            for new_name, success in results:
-                if success:
-                    successful.add(new_name)
-                    logger.debug(f"已保存: {final_images_dir / new_name}")
+            # 真正移除转换失败的条目：这些引用随后会从 Markdown 中删除，不再产出断链
+            for path in list(path_to_info.keys()):
+                new_name, _ = path_to_info[path]
+                if new_name not in successful:
+                    logger.warning(f"图片转换失败，将从引用中移除: {path}")
+                    del path_to_info[path]
 
-        # 真正移除转换失败的条目：这些引用随后会从 Markdown 中删除，不再产出断链
-        for path in list(path_to_info.keys()):
-            new_name, _ = path_to_info[path]
-            if new_name not in successful:
-                logger.warning(f"图片转换失败，将从引用中移除: {path}")
-                del path_to_info[path]
+            if successful:
+                final_images_dir.mkdir(parents=True, exist_ok=True)
+                moved: set[str] = set()
+                for new_name in successful:
+                    try:
+                        os.replace(staging_dir / new_name, final_images_dir / new_name)
+                        moved.add(new_name)
+                    except OSError as e:
+                        logger.warning(
+                            f"图片落盘失败，将从引用中移除: {new_name} ({e})"
+                        )
+                for path in list(path_to_info.keys()):
+                    if path_to_info[path][0] not in moved:
+                        del path_to_info[path]
+                # 搬运成功后清理上一轮遗留、本轮未产出的 image_XX.png（不动用户文件）
+                for f in final_images_dir.iterdir():
+                    if (
+                        f.is_file()
+                        and PRODUCED_IMAGE_NAME_RE.fullmatch(f.name)
+                        and f.name not in moved
+                    ):
+                        f.unlink(missing_ok=True)
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     # 替换 Markdown 中的引用
     def replacer(m: re.Match[str]) -> str:

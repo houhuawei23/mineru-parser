@@ -1,4 +1,7 @@
 **/.**
+# 版本化的 git hooks（启用：git config core.hooksPath .githooks）
+!.githooks/
+!.githooks/**
 # Project specific - Config files (keep example)
 config.yml
 config.json

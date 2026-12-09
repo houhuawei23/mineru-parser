@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -68,10 +69,12 @@ def batch_cmd(
         None, "-o", "--output", path_type=Path, help="输出目录（默认与输入同目录）"
     ),
     recursive: bool = typer.Option(False, "-r", "--recursive", help="递归处理子目录"),
-    include: str = typer.Option(
+    include: str | None = typer.Option(
         None, "-I", "--include", help="包含的文件模式（默认 *.pdf）"
     ),
-    exclude: str = typer.Option(None, "-E", "--exclude", help="排除的文件模式（正则）"),
+    exclude: str | None = typer.Option(
+        None, "-E", "--exclude", help="排除的文件模式（正则）"
+    ),
     token: str | None = typer.Option(None, "-t", "--token", help="MinerU API Token"),
     model: str | None = typer.Option(
         None, "-m", "--model", help="解析模型：vlm 或 pipeline"
@@ -85,10 +88,10 @@ def batch_cmd(
     reset_failed: bool = typer.Option(
         False, "--reset-failed", help="重置失败任务并重试"
     ),
-    concurrency: int = typer.Option(
+    concurrency: int | None = typer.Option(
         None, "--concurrency", help="并发处理文件数（1=顺序，默认从配置读取）"
     ),
-    target_chunk_pages: int = typer.Option(
+    target_chunk_pages: int | None = typer.Option(
         None, "--target-chunk-pages", help="自适应分片目标页数"
     ),
     no_cache: bool = typer.Option(
@@ -99,13 +102,23 @@ def batch_cmd(
     rc: RunContext = ctx.obj
     resolve_subcommand_config(rc, config_path)
     cfg = rc.config
-    validate_token(token or cfg.token, quiet=rc.quiet)
+    # dry-run 不需要凭据；其余模式先校验 token
+    if not rc.dry_run:
+        validate_token(token or cfg.token, quiet=rc.quiet)
 
     # 子命令 --no-cache 与全局 --no-cache 取并集
     disable_cache = rc.no_cache or no_cache
+    if output_dir is not None and output_dir.exists() and not output_dir.is_dir():
+        print_error(f"-o 必须是目录: {output_dir}", quiet=rc.quiet)
+        log_run_result(False, elapsed=0.0, files_done=0, files_failed=0)
+        raise typer.Exit(1)
 
     include_pattern = include if include is not None else cfg.batch_include_pattern
     exclude_pattern = exclude if exclude is not None else cfg.batch_exclude_pattern
+    if not input_path.exists():
+        print_error(f"输入路径不存在: {input_path}", quiet=rc.quiet)
+        log_run_result(False, elapsed=0.0, files_done=0, files_failed=0)
+        raise typer.Exit(1)
     if input_path.is_file():
         paths = [input_path] if input_path.suffix.lower() == ".pdf" else []
     else:
@@ -118,7 +131,8 @@ def batch_cmd(
 
     if not paths:
         console.print("[muted]未找到 PDF 文件[/]")
-        log_run_result(False, elapsed=0.0, files_done=0, files_failed=0)
+        # 无事可做 = 成功（与退出码 0 保持一致，避免日志 FAILURE / 退出码 0 的矛盾）
+        log_run_result(True, elapsed=0.0, files_done=0, files_failed=0)
         raise typer.Exit(0)
 
     # 预检：剔除损坏/伪装成 .pdf 的文件，避免上传后才在轮询阶段失败
@@ -137,6 +151,30 @@ def batch_cmd(
         raise typer.Exit(1)
 
     out_base = output_dir or (input_path if input_path.is_dir() else input_path.parent)
+    # 递归目录输入时镜像相对目录结构，避免不同子目录下的同名 PDF
+    # 写到同一输出目录而静默互相覆盖（状态库按完整路径区分，二者都会被处理）。
+    mirror_tree = recursive and input_path.is_dir()
+
+    def output_dir_for(pdf_path: Path) -> Path:
+        if mirror_tree:
+            rel = pdf_path.relative_to(input_path)
+            return out_base / rel.parent / pdf_path.stem
+        return out_base / pdf_path.stem
+
+    # 兜底：即便镜像布局，出现同一输出目录也明确报错而不是覆盖
+    planned: dict[Path, list[Path]] = {}
+    for pdf_path in paths:
+        planned.setdefault(output_dir_for(pdf_path), []).append(pdf_path)
+    collisions = {d: ps for d, ps in planned.items() if len(ps) > 1}
+    if collisions:
+        detail = "\n".join(
+            f"  {d}: " + ", ".join(str(p) for p in ps)
+            for d, ps in sorted(collisions.items())
+        )
+        print_error(f"多个输入文件映射到同一输出目录：\n{detail}", quiet=rc.quiet)
+        log_run_result(False, elapsed=0.0, files_done=0, files_failed=0)
+        raise typer.Exit(1)
+
     md_opts = build_md_options(rc, cfg)
     model_version = model or cfg.model_version
     chunk_pages = (
@@ -151,6 +189,7 @@ def batch_cmd(
                 rows, total_pages, total_size_mb, model_version, out_base
             )
         )
+        log_run_result(True, elapsed=0.0, files_done=0, files_failed=0)
         raise typer.Exit(0)
 
     state_file = get_state_file(input_path, out_base)
@@ -159,7 +198,19 @@ def batch_cmd(
     tok = token or cfg.token
     start = time.perf_counter()
 
-    with BatchStateManager(state_file) as state:
+    try:
+        state_ctx = BatchStateManager(state_file)
+    except sqlite3.Error as e:
+        print_error(f"状态库错误: {e}", quiet=rc.quiet)
+        log_run_result(
+            False,
+            elapsed=time.perf_counter() - start,
+            files_done=0,
+            files_failed=0,
+        )
+        raise typer.Exit(1) from e
+
+    with state_ctx as state:
         if reset_failed:
             n = state.reset_failed()
             console.print(f"[accent]已重置 {n} 个失败任务[/]")
@@ -186,15 +237,17 @@ def batch_cmd(
         # 原子认领任务（磁盘真值先于状态库），构造 ParseParams
         claimed: list[tuple[Path, ParseParams]] = []
         for pdf_path in paths:
-            # 布局与 parse 默认对齐：<out>/<stem>/<stem>.md（v2.2.0 起不再加 _parsed 后缀）
-            out_dir = out_base / pdf_path.stem
+            # 布局与 parse 默认对齐：<out>/<stem>/<stem>.md（递归输入镜像相对目录）
+            out_dir = output_dir_for(pdf_path)
             md_path = out_dir / f"{pdf_path.stem}.md"
             if resume and not force and md_path.exists() and md_path.stat().st_size > 0:
                 # 输出已存在：视为已完成，与状态库对账（磁盘真值优先）
                 state.update_job(str(pdf_path), JobStatus.COMPLETED)
                 skipped_existing += 1
                 continue
-            if not state.try_start_job(str(pdf_path), resume=resume and not force):
+            if not state.try_start_job(
+                str(pdf_path), resume=resume and not force, force=force
+            ):
                 continue
             out_dir.mkdir(parents=True, exist_ok=True)
             params = ParseParams(
@@ -294,5 +347,6 @@ def batch_cmd(
         files_failed=failed,
     )
     if failed:
-        logger.warning(f"失败 {failed}/{len(claimed)} 个文件")
+        # 走 stderr + quiet 感知：-q 下失败原因也不能被日志级别吞掉
+        print_error(f"失败 {failed}/{len(claimed)} 个文件", quiet=rc.quiet)
         raise typer.Exit(1)

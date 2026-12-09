@@ -1,7 +1,7 @@
 """可复用引擎：与 CLI/编排无关的纯业务能力。
 
 包含 PDF 切分、JSON 解析、Markdown 生成、图片后处理、缓存、批量状态管理与工具函数。
-这些模块可独立于 Typer/Rich/日志系统使用，便于单测与复用。
+这些模块可独立于 Typer/Rich 使用（日志经 loguru），便于单测与复用。
 """
 
 from mineru_parser.engines.cache import (

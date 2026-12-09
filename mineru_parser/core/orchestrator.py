@@ -22,7 +22,8 @@ from mineru_parser.core.api_client import (
     poll_batch_result,
     upload_file_to_url,
 )
-from mineru_parser.core.http import close_all_sessions, get_session
+from mineru_parser.core.http import close_session, get_session
+from mineru_parser.engines.archives import is_valid_zip
 from mineru_parser.engines.cache import (
     cache_group_dir,
     cache_zip_path,
@@ -32,15 +33,16 @@ from mineru_parser.engines.cache import (
     save_to_cache,
     write_source_marker,
 )
+from mineru_parser.engines.fs import atomic_write_bytes
+from mineru_parser.engines.image_processor import PRODUCED_IMAGE_NAME_RE
 from mineru_parser.engines.markdown import build_markdown_from_zip, merge_markdown_parts
 from mineru_parser.engines.pdf_splitter import (
-    chunk_ranges,
-    compute_pages_per_chunk,
     extract_pages_to_pdf,
     get_pdf_info,
     parse_pages_spec,
-    split_pdf_adaptive,
-    split_pdf_by_limits,
+    plan_chunk_ranges,
+    split_pdf_planned,
+    validate_pdf,
 )
 from mineru_parser.errors import ParseError
 from mineru_parser.models.config import RootConfig
@@ -122,7 +124,7 @@ def parse_pdf_via_api(
             output_dir.mkdir(parents=True, exist_ok=True)
             if save_zip_to_output:
                 zip_path = output_dir.parent / f"{pdf_path.stem}{zip_suffix}"
-                zip_path.write_bytes(zip_content)
+                atomic_write_bytes(zip_path, zip_content)
                 logger.info(f"已保存 zip: {zip_path}")
             if progress_callback is not None:
                 progress_callback("build", {})
@@ -206,18 +208,18 @@ def parse_pdf_via_api(
     logger.info(f"download done in {time.perf_counter() - t0:.2f}s")
     if not zip_content:
         raise ParseError("下载解析结果失败")
+    # 下载内容可能是错误页/截断数据：解包前校验，失败走 ParseError 契约而非裸 BadZipFile
+    if not is_valid_zip(zip_content):
+        raise ParseError("下载的解析结果不是有效 zip（内容可能损坏），请重试")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     if save_zip_to_output:
         zip_path = output_dir.parent / f"{pdf_path.stem}{zip_suffix}"
-        zip_path.write_bytes(zip_content)
+        atomic_write_bytes(zip_path, zip_content)
         logger.info(f"已保存 zip: {zip_path}")
 
-    # 写入缓存
-    if cache_enabled and use_cache and cache_file is not None:
-        save_to_cache(cache_file, zip_content)
-
-    # 构建 Markdown
+    # 构建 Markdown（成功后才写缓存：构建失败的结果不写入缓存，
+    # 避免损坏/不完整的结果被缓存后永久复用）
     if progress_callback is not None:
         progress_callback("build", {})
     t0 = time.perf_counter()
@@ -225,24 +227,42 @@ def parse_pdf_via_api(
     logger.info(f"build done in {time.perf_counter() - t0:.2f}s")
     if markdown is None:
         raise ParseError("解析结果中未找到有效 Markdown 内容")
+
+    if cache_enabled and use_cache and cache_file is not None:
+        save_to_cache(cache_file, zip_content)
     return markdown
 
 
-def _publish_outputs(produced_dir: Path, output_dir: Path) -> None:
+def _publish_outputs(
+    produced_dir: Path, output_dir: Path, images_dir_name: str = "images"
+) -> None:
     """将本轮产物（合并 md + images/）从本次运行的临时目录移动到最终输出目录。
 
     数据安全约定：**只移动本轮生成的文件，绝不删除 ``output_dir`` 中的既有内容**。
+    - 目录（images/）先发布、md 文件最后发布：中途失败时目标目录不会出现
+      「有 md 但图片不全」的假完成态（md 存在是 resume 的完成判据）；
     - 目标中同名的 md 文件被覆盖（视为本轮产物的最新版本）；
     - 目标已存在 ``images/`` 时仅逐文件合并覆盖（``dirs_exist_ok``），目录中
-      与本轮无关的用户文件原样保留；
+      与本轮无关的用户文件原样保留；本轮未产出的 ``image_XX.png`` 被清理；
     - 其余既有文件/目录一律不动。
     """
-    for item in produced_dir.iterdir():
+    # 目录在前、普通文件在后（md 最后落地）
+    items = sorted(produced_dir.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+    for item in items:
         dest = output_dir / item.name
         try:
             if item.is_dir():
                 if dest.exists():
                     shutil.copytree(item, dest, dirs_exist_ok=True)
+                    if item.name == images_dir_name:
+                        produced = {p.name for p in item.iterdir() if p.is_file()}
+                        for f in dest.iterdir():
+                            if (
+                                f.is_file()
+                                and PRODUCED_IMAGE_NAME_RE.fullmatch(f.name)
+                                and f.name not in produced
+                            ):
+                                f.unlink(missing_ok=True)
                 else:
                     shutil.move(str(item), str(dest))
             else:
@@ -270,7 +290,11 @@ def orchestrate_parse(
     file_size_limit_mb = params.file_size_limit_mb or config.file_size_limit_mb
     page_limit = params.page_limit or config.page_limit
     max_workers = params.max_workers or config.max_workers
-    target_chunk_pages = params.target_chunk_pages or config.target_chunk_pages
+    target_chunk_pages = (
+        params.target_chunk_pages
+        if params.target_chunk_pages is not None
+        else config.target_chunk_pages
+    )
     cache_dir = params.cache_dir or config.cache_dir
     # 局部短名，避免 pre-commit 密钥扫描正则在 ``token=<12+ 字符>`` 上误报。
     tok = params.token
@@ -280,6 +304,12 @@ def orchestrate_parse(
     if not pdf_path.exists():
         logger.error(f"文件不存在: {pdf_path}")
         raise ParseError(f"文件不存在: {pdf_path}")
+    # 预检放在编排入口而非仅命令层：orchestrate_parse 是公开 API，
+    # 任何调用方都不该把损坏/截断 PDF 送到网络请求阶段。
+    pdf_error = validate_pdf(pdf_path)
+    if pdf_error is not None:
+        logger.error(pdf_error)
+        raise ParseError(pdf_error)
 
     # 页码提取（--pages）
     working_pdf = pdf_path
@@ -313,70 +343,76 @@ def orchestrate_parse(
         extracted_indices = indices
         logger.info(f"已按 --pages 提取 {len(indices)} 页用于解析")
 
-    size_limit_bytes = int(file_size_limit_mb * 1024 * 1024)
-    num_pages, size_bytes = get_pdf_info(working_pdf)
-
-    # 缓存身份：基于「源 PDF 内容 + 源页码集合」，与切分/提取的派生字节无关。
-    # source_map[j] = working_pdf 第 j 页对应的源页码（0-based）；
-    # 无 --pages 时为恒等映射，有 --pages 时为提取的页码列表。
-    source_pdf = pdf_path
-    has_pages = extracted_indices is not None
-    source_map = (
-        list(extracted_indices)
-        if extracted_indices is not None
-        else list(range(num_pages))
-    )
     try:
-        source_hash = compute_source_hash(source_pdf, config)
-    except FileNotFoundError as e:  # 源文件在校验后仍消失（极端竞态）→ 关闭缓存兜底
-        logger.error(f"{e}，本次将跳过缓存")
-        source_hash = ""
+        size_limit_bytes = int(file_size_limit_mb * 1024 * 1024)
+        num_pages, size_bytes = get_pdf_info(working_pdf)
 
-    if progress_callback is not None:
-        progress_callback(
-            "start",
-            {
-                "pdf_path": str(pdf_path),
-                "num_pages": num_pages,
-                "size_bytes": size_bytes,
-                "size_mb": size_bytes / 1024 / 1024,
-            },
+        # 缓存身份：基于「源 PDF 内容 + 源页码集合」，与切分/提取的派生字节无关。
+        # source_map[j] = working_pdf 第 j 页对应的源页码（0-based）；
+        # 无 --pages 时为恒等映射，有 --pages 时为提取的页码列表。
+        source_pdf = pdf_path
+        has_pages = extracted_indices is not None
+        source_map = (
+            list(extracted_indices)
+            if extracted_indices is not None
+            else list(range(num_pages))
         )
+        try:
+            source_hash = compute_source_hash(source_pdf, config)
+        except FileNotFoundError as e:  # 源文件在校验后仍消失（极端竞态）→ 关闭缓存兜底
+            logger.error(f"{e}，本次将跳过缓存")
+            source_hash = ""
 
-    try:
-        return _orchestrate_body(
-            working_pdf=working_pdf,
-            md_name=md_name,
-            token=tok,
-            output_dir=params.output_dir,
-            config=config,
-            page_limit=page_limit,
-            max_workers=max_workers,
-            size_limit_bytes=size_limit_bytes,
-            num_pages=num_pages,
-            size_bytes=size_bytes,
-            base_url=base_url,
-            model_version=model_version,
-            poll_interval=poll_interval,
-            max_wait=max_wait,
-            include_header=params.include_header,
-            include_footer=params.include_footer,
-            include_page_number=params.include_page_number,
-            include_footnote=params.include_footnote,
-            merge_paragraphs=params.merge_paragraphs,
-            inline_footnotes=params.inline_footnotes,
-            recrop_figures=params.recrop_figures,
-            cache_enabled=params.cache_enabled,
-            cache_dir=cache_dir,
-            use_cache=params.use_cache,
-            source_pdf=source_pdf,
-            source_hash=source_hash,
-            source_map=source_map,
-            has_pages=has_pages,
-            rate_limiter=ctx.rate_limiter,
-            target_chunk_pages=target_chunk_pages,
-            progress_callback=progress_callback,
-        )
+        if progress_callback is not None:
+            progress_callback(
+                "start",
+                {
+                    "pdf_path": str(pdf_path),
+                    "num_pages": num_pages,
+                    "size_bytes": size_bytes,
+                    "size_mb": size_bytes / 1024 / 1024,
+                },
+            )
+
+        try:
+            return _orchestrate_body(
+                working_pdf=working_pdf,
+                md_name=md_name,
+                token=tok,
+                output_dir=params.output_dir,
+                config=config,
+                page_limit=page_limit,
+                max_workers=max_workers,
+                size_limit_bytes=size_limit_bytes,
+                num_pages=num_pages,
+                size_bytes=size_bytes,
+                base_url=base_url,
+                model_version=model_version,
+                poll_interval=poll_interval,
+                max_wait=max_wait,
+                include_header=params.include_header,
+                include_footer=params.include_footer,
+                include_page_number=params.include_page_number,
+                include_footnote=params.include_footnote,
+                merge_paragraphs=params.merge_paragraphs,
+                inline_footnotes=params.inline_footnotes,
+                recrop_figures=params.recrop_figures,
+                cache_enabled=params.cache_enabled,
+                cache_dir=cache_dir,
+                use_cache=params.use_cache,
+                source_pdf=source_pdf,
+                source_hash=source_hash,
+                source_map=source_map,
+                has_pages=has_pages,
+                rate_limiter=ctx.rate_limiter,
+                target_chunk_pages=target_chunk_pages,
+                progress_callback=progress_callback,
+            )
+        except ParseError:
+            raise
+        except Exception as e:  # noqa: BLE001 — 公开 API 的失败契约统一为 ParseError
+            logger.exception("编排失败")
+            raise ParseError(f"编排失败: {e}") from e
     finally:
         if temp_extracted is not None:
             temp_extracted.unlink(missing_ok=True)
@@ -452,24 +488,27 @@ def _orchestrate_body(
         # 局部命名避开 ``token`` 后缀，以免 pre-commit 密钥扫描正则在
         # ``*_token = <12+ 字符>`` 上误报（describe_page_token 返回值较长）。
         page_tag = "full" if not has_pages else describe_page_token(source_map)
-        return parse_pdf_via_api(
-            working_pdf,
-            token,
-            output_dir,
-            config,
-            base_url=base_url,
-            model_version=model_version,
-            poll_interval=poll_interval,
-            max_wait=max_wait,
-            cache_enabled=cache_enabled,
-            cache_dir=cache_dir,
-            use_cache=use_cache,
-            cache_file=cache_file_for_token(page_tag),
-            save_zip_to_output=False,
-            output_md_name=md_name,
-            progress_callback=progress_callback,
-            **common_md,
-        )
+        # 未切分路径同样受 api_rate_limit 约束：否则 batch 并发时
+        # 每个文件一个在途 API 调用，限流形同虚设。
+        with rate_limiter:
+            return parse_pdf_via_api(
+                working_pdf,
+                token,
+                output_dir,
+                config,
+                base_url=base_url,
+                model_version=model_version,
+                poll_interval=poll_interval,
+                max_wait=max_wait,
+                cache_enabled=cache_enabled,
+                cache_dir=cache_dir,
+                use_cache=use_cache,
+                cache_file=cache_file_for_token(page_tag),
+                save_zip_to_output=False,
+                output_md_name=md_name,
+                progress_callback=progress_callback,
+                **common_md,
+            )
 
     # 需要切分：片段输出到临时目录，合并后仅保留 xx.md 和 images/
     with tempfile.TemporaryDirectory(prefix=config.temp_dir_prefix) as tmp:
@@ -478,31 +517,20 @@ def _orchestrate_body(
         if progress_callback is not None:
             progress_callback("split_start", {})
 
-        if target_chunk_pages > 0 and num_pages > target_chunk_pages:
-            split_paths = split_pdf_adaptive(
-                working_pdf,
-                target_chunk_pages=target_chunk_pages,
-                page_limit=page_limit,
-                size_limit_bytes=size_limit_bytes,
-                temp_dir=temp_dir,
-            )
-        else:
-            split_paths = split_pdf_by_limits(
-                working_pdf,
-                page_limit=page_limit,
-                size_limit_bytes=size_limit_bytes,
-                temp_dir=temp_dir,
-            )
+        # 切分计划与缓存键映射同源：ranges 既用于实际切分，也用于推导每个片段
+        # 覆盖的源页码，二者不可能错位。
+        ranges = plan_chunk_ranges(
+            num_pages,
+            size_bytes,
+            page_limit,
+            size_limit_bytes,
+            target_chunk_pages,
+            force_split=True,
+        )
+        split_paths = split_pdf_planned(working_pdf, ranges, temp_dir)
 
         if progress_callback is not None:
             progress_callback("split_done", {"total_parts": len(split_paths)})
-
-        # 片段边界（与 split_paths 一一对应）：用同一份切分逻辑推导每个片段覆盖的源页码，
-        # 从而得到稳定缓存键（与 PyMuPDF 写出字节的随机性无关）。
-        pages_per_chunk = compute_pages_per_chunk(
-            num_pages, size_bytes, page_limit, size_limit_bytes, target_chunk_pages
-        )
-        ranges = chunk_ranges(num_pages, pages_per_chunk)
 
         part_results: dict[int, Path] = {}
 
@@ -536,6 +564,10 @@ def _orchestrate_body(
                     return (idx, part_out, None)
             except Exception as e:  # noqa: BLE001 — 收集错误后统一汇总失败片段
                 return (idx, None, str(e) or repr(e))
+            finally:
+                # 只回收本线程自己的 session。不能用进程级 close_all_sessions：
+                # batch 并发时其他文件的工作线程仍在使用各自的 session。
+                close_session()
 
         failed = 0
         first_error = ""
@@ -553,8 +585,6 @@ def _orchestrate_body(
                     failed += 1
                     if err and not first_error:
                         first_error = err
-        # 片段线程是一次性的：回收其线程本地 session，避免连接泄漏
-        close_all_sessions(exclude_current=True)
 
         if failed > 0:
             logger.error(
@@ -580,5 +610,7 @@ def _orchestrate_body(
             images_dir_name=config.output_images_dir,
             part_md_name=config.part_md_name,
         )
-        _publish_outputs(merged_dir, output_dir)
+        _publish_outputs(
+            merged_dir, output_dir, images_dir_name=config.output_images_dir
+        )
         return merged

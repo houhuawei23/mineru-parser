@@ -36,6 +36,33 @@ _VLM_PSEUDO_TEXT_RE = re.compile(
 )
 
 
+def _safe_int(value: object, default: int = 0) -> int:
+    """把外部数据中的值安全转为 int（bool/None/非数字字符串回退默认值）。"""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _join_caption(caption: object) -> str:
+    """把 caption 字段（str / list[str|dict] / 其他）安全拼为一段文本。"""
+    if isinstance(caption, str):
+        return sanitize_text(caption.strip())
+    if isinstance(caption, list):
+        parts = []
+        for c in caption:
+            text = c.get("content", "") if isinstance(c, dict) else str(c)
+            text = sanitize_text(str(text).strip())
+            if text:
+                parts.append(text)
+        return " ".join(parts)
+    return ""
+
+
 def _is_vlm_pseudo_text(text: str) -> bool:
     """判断是否为 VLM/OCR 自我修正说明噪声。"""
     return bool(text and _VLM_PSEUDO_TEXT_RE.search(text))
@@ -73,6 +100,8 @@ def sanitize_text(text: str) -> str:
     cleaned = "".join(c for c in cleaned if not 0x7F <= ord(c) <= 0x9F)
     # 移除零宽字符
     cleaned = "".join(c for c in cleaned if c not in _ZERO_WIDTH_CHARS)
+    # 移除孤立代理项（JSON "\ud800" 转义、错误解码都可能产生；写出 UTF-8 时会崩）
+    cleaned = "".join(c for c in cleaned if not 0xD800 <= ord(c) <= 0xDFFF)
     # 统一换行
     return cleaned.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -126,8 +155,8 @@ class _TableHTMLParser(HTMLParser):
         elif tag in ("td", "th") and self._in_table:
             self._in_cell = True
             self._cell_tag = tag
-            self._colspan = max(1, int(attrs_dict.get("colspan", 1) or 1))
-            self._rowspan = max(1, int(attrs_dict.get("rowspan", 1) or 1))
+            self._colspan = max(1, _safe_int(attrs_dict.get("colspan"), 1))
+            self._rowspan = max(1, _safe_int(attrs_dict.get("rowspan"), 1))
             self._cell_parts = []
         elif tag == "br" and self._in_cell:
             self._cell_parts.append(" ")
@@ -311,8 +340,8 @@ class ParsedPage:
 
 def find_content_list_json(extract_dir: Path) -> Path | None:
     """
-    在解压目录中查找 content_list JSON 文件。
-    支持格式：*_content_list.json 或 content_list.json
+    在解压目录中查找 v1 content_list JSON 文件。
+    支持格式：*_content_list.json 或 content_list.json；v2 文件由调用方单独发现。
     """
     candidates = list(extract_dir.rglob("*_content_list.json")) + list(
         extract_dir.rglob("content_list.json")
@@ -320,7 +349,7 @@ def find_content_list_json(extract_dir: Path) -> Path | None:
     for p in candidates:
         if "content_list_v2" not in p.name:
             return p
-    return candidates[0] if candidates else None
+    return None
 
 
 def _extract_text_from_content_list_item(item: dict) -> str:
@@ -340,16 +369,17 @@ def _extract_text_from_content_list_item(item: dict) -> str:
         return "" if _is_vlm_pseudo_text(text) else text
     if t == "list":
         items = item.get("list_items", [])
+        if not isinstance(items, list):
+            items = []
+        items = [str(s) for s in items if s is not None]
         return _list_items_to_markdown(items, sub_type=item.get("sub_type", ""))
     if t == "table":
         body = sanitize_text(item.get("table_body", ""))
-        caption = item.get("table_caption", [])
-        cap_text = sanitize_text(" ".join(caption).strip()) if caption else ""
+        cap_text = _join_caption(item.get("table_caption"))
         return f"**{cap_text}**\n\n{body}" if cap_text else body
     if t == "code":
         body = sanitize_text(item.get("code_body", ""))
-        caption = item.get("code_caption", [])
-        cap_text = sanitize_text(" ".join(caption).strip()) if caption else ""
+        cap_text = _join_caption(item.get("code_caption"))
         # code_body 通常已包含 ```language\n...\n```，直接返回
         if cap_text:
             return f"{cap_text}\n\n{body}"
@@ -365,9 +395,17 @@ def _extract_text_from_content_list_item(item: dict) -> str:
 def _build_image_markdown(item: dict) -> str:
     """为 image / chart 类型构建 Markdown：图片 + mermaid + caption（多行 caption 用硬换行连接）。"""
     img_path = sanitize_text(item.get("img_path", ""))
-    captions = item.get("image_caption", []) or item.get("chart_caption", [])
-    cap_lines = [sanitize_text(c.strip()) for c in captions if c.strip()]
-    mermaid = sanitize_text((item.get("content") or "").strip())
+    captions = item.get("image_caption") or item.get("chart_caption") or []
+    if isinstance(captions, str):
+        captions = [captions]
+    cap_lines: list[str] = []
+    for c in captions if isinstance(captions, list) else []:
+        text = c.get("content", "") if isinstance(c, dict) else str(c)
+        text = sanitize_text(str(text).strip())
+        if text:
+            cap_lines.append(text)
+    raw_mermaid = item.get("content")
+    mermaid = sanitize_text(raw_mermaid.strip()) if isinstance(raw_mermaid, str) else ""
     parts: list[str] = []
     if img_path:
         parts.append(f"![]({img_path})")
@@ -382,12 +420,12 @@ def _item_to_content_md(item: dict, text: str) -> str:
     """将 content_list 单项转为 Markdown 内容块。"""
     t = item.get("type", "")
     if t == "text":
-        level = item.get("text_level", 0)
+        level = _safe_int(item.get("text_level", 0), 0)
         if level and level >= 1:
             return f"# {text}" if level == 1 else f"{'#' * min(level, 6)} {text}"
         return text
     if t == "title":
-        level = item.get("text_level", 1)
+        level = _safe_int(item.get("text_level", 1), 1)
         return f"{'#' * min(level, 6)} {text}"
     if t in ("image", "chart"):
         return _build_image_markdown(item)
@@ -410,7 +448,7 @@ def _is_plain_paragraph(item: dict) -> bool:
     t = item.get("type", "")
     if t != "text":
         return False
-    level = item.get("text_level", 0)
+    level = _safe_int(item.get("text_level", 0), 0)
     return not level or level == 0
 
 
@@ -665,9 +703,14 @@ def content_list_json_to_markdown(
     pages_data: dict[int, ParsedPage] = defaultdict(ParsedPage)
 
     for item in data:
+        if not isinstance(item, dict):
+            logger.warning(
+                f"content_list JSON 中存在非对象条目，已跳过: {type(item).__name__}"
+            )
+            continue
         t = item.get("type", "")
         text = _extract_text_from_content_list_item(item)
-        page_idx = item.get("page_idx", 0)
+        page_idx = _safe_int(item.get("page_idx", 0), 0)
         page = pages_data[page_idx]
 
         if t == "header" and text:
@@ -740,14 +783,18 @@ def _build_image_markdown_v2(item: dict) -> str:
         if isinstance(img_source, dict)
         else ""
     )
-    mermaid = sanitize_text((content.get("content") or "").strip())
+    raw_mermaid = content.get("content")
+    mermaid = sanitize_text(raw_mermaid.strip()) if isinstance(raw_mermaid, str) else ""
     cap_lines: list[str] = []
-    captions = content.get("image_caption", []) or content.get("chart_caption", [])
-    for cap in captions:
+    captions = content.get("image_caption") or content.get("chart_caption") or []
+    if isinstance(captions, str):
+        captions = [captions]
+    for cap in captions if isinstance(captions, list) else []:
         if isinstance(cap, dict):
-            line = sanitize_text(cap.get("content", "").strip())
+            raw = cap.get("content", "")
         else:
-            line = sanitize_text(str(cap).strip())
+            raw = cap
+        line = sanitize_text(raw.strip()) if isinstance(raw, str) else ""
         if line:
             cap_lines.append(line)
     parts: list[str] = []
@@ -866,11 +913,13 @@ def _convert_v2_to_content_blocks(
         ] = []  # (md, item, is_plain, text)
 
         for item in page_items:
+            if not isinstance(item, dict):
+                logger.warning("content_list_v2 中存在非对象条目，已跳过")
+                continue
             t = item.get("type", "")
             content = item.get("content", {})
-            text = (
-                _get_text_from_content_v2(content) if isinstance(content, dict) else ""
-            )
+            content_dict = content if isinstance(content, dict) else {}
+            text = _get_text_from_content_v2(content_dict)
 
             if t == "header" and text:
                 pages_meta[page_idx].headers.append(text)
@@ -883,20 +932,25 @@ def _convert_v2_to_content_blocks(
                     _format_footnote(text) if include_footnote else ""
                 )
             elif t == "title":
-                level = content.get("level", 1)
+                level = _safe_int(content_dict.get("level", 1), 1)
+                level = max(1, level)
                 md = f"{'#' * min(level, 6)} {text}"
                 page_blocks.append((md, item, False, text))
             elif t == "paragraph":
                 page_blocks.append((text, item, True, text))
             elif t == "list":
-                list_type = (
-                    content.get("list_type", "") if isinstance(content, dict) else ""
-                )
+                list_type = content_dict.get("list_type", "")
+                raw_items = content_dict.get("list_items", [])
+                if not isinstance(raw_items, list):
+                    raw_items = []
                 item_texts: list[str] = []
-                for li in content.get("list_items", []):
+                for li in raw_items:
                     ic = li.get("item_content", []) if isinstance(li, dict) else []
+                    if not isinstance(ic, list):
+                        ic = []
                     line = " ".join(
-                        c.get("content", "") if isinstance(c, dict) else "" for c in ic
+                        str(c.get("content") or "") if isinstance(c, dict) else ""
+                        for c in ic
                     ).strip()
                     if line:
                         item_texts.append(line)
@@ -905,13 +959,9 @@ def _convert_v2_to_content_blocks(
                     if md:
                         page_blocks.append((md, item, False, text))
             elif t == "code":
-                caption = _get_code_caption_from_content_v2(content)
-                code_body = _get_code_content_from_content_v2(content)
-                lang = (
-                    content.get("code_language", "")
-                    if isinstance(content, dict)
-                    else ""
-                )
+                caption = _get_code_caption_from_content_v2(content_dict)
+                code_body = _get_code_content_from_content_v2(content_dict)
+                lang = content_dict.get("code_language", "")
                 md_parts: list[str] = []
                 if caption:
                     md_parts.append(caption)
@@ -920,10 +970,8 @@ def _convert_v2_to_content_blocks(
                 if md_parts:
                     page_blocks.append(("\n\n".join(md_parts), item, False, text))
             elif t == "equation_interline":
-                math = (
-                    content.get("math_content", "") if isinstance(content, dict) else ""
-                )
-                math = sanitize_text(math).strip()
+                math = content_dict.get("math_content", "")
+                math = sanitize_text(math).strip() if isinstance(math, str) else ""
                 if math:
                     if math.startswith("$$") and math.endswith("$$"):
                         page_blocks.append((math, item, False, text))

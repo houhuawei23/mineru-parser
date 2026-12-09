@@ -1,21 +1,18 @@
 """
 MinerU PDF 解析器：将 PDF 解析为 Markdown，支持页眉、页脚、页码、脚注。
 
-主要模块：
-- api: MinerU API 调用（上传、轮询、下载）
-- json_parser: 解析 content_list JSON
-- markdown: 生成 Markdown 文本
-- config: 配置加载
+分层结构见 ``CONVENTIONS.md``：``commands/``（Typer + Rich）、``core/``（业务编排）、
+``engines/``（可复用纯逻辑）、``models/``（Pydantic 配置与 DTO）。
 """
 
-__version__ = "2.2.1"
-
+from mineru_parser._version import __version__
 from mineru_parser.core.batch import run_batch
 from mineru_parser.core.orchestrator import orchestrate_parse, parse_pdf_via_api
 from mineru_parser.core.result import ParseResult
 from mineru_parser.engines.markdown import regenerate_markdown_from_json
-from mineru_parser.models.config import ConfigError, load_config
+from mineru_parser.errors import ConfigError
 from mineru_parser.models.config import RootConfig as Config
+from mineru_parser.models.config import load_config
 from mineru_parser.models.params import ParseParams, RunContext
 
 __all__ = [

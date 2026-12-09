@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from loguru import logger
 
-# 优先使用 pymupdf (fitz)：C 实现，对复杂内部结构的 PDF 切分比纯 Python 的 pypdf
+# 优先使用 pymupdf：C 实现，对复杂内部结构的 PDF 切分比纯 Python 的 pypdf
 # 快数百倍（真实 622 页 PDF 实测：切 50 页 pypdf≈37s，pymupdf≈0.11s）。
-# pypdf 仅作为 pymupdf 不可用时的 fallback。
+# 新版包名为 pymupdf；旧版本只有 fitz 别名（先试新名可避免弃用告警）。
 try:
-    import fitz  # type: ignore[import-untyped]
+    import pymupdf as fitz  # type: ignore[import-untyped]
 
     _HAS_FITZ = True
-except ImportError:  # pragma: no cover - fallback 路径，仅 pymupdf 缺失时触发
-    fitz = None  # type: ignore[assignment]
-    _HAS_FITZ = False
+except ImportError:  # pragma: no cover - 旧版 pymupdf / fallback 路径
+    try:
+        import fitz  # type: ignore[import-untyped,no-redef]
+
+        _HAS_FITZ = True
+    except ImportError:
+        fitz = None  # type: ignore[assignment]
+        _HAS_FITZ = False
 
 from pypdf import PdfReader, PdfWriter
 
@@ -90,28 +96,36 @@ def _save_page_range(src: Path, start: int, end: int, dest: Path) -> None:
     将 ``src`` 的连续页区间 ``[start, end)``（0-based、左闭右开）写入新 PDF ``dest``。
 
     优先用 pymupdf（``insert_pdf`` 一次性拷贝连续区间，最快）；不可用时回退 pypdf。
+    先写同目录临时文件再 ``os.replace``：中途失败不会留下半个 PDF。
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if _HAS_FITZ:
-        doc = fitz.open(str(src))
-        try:
-            out = fitz.open()
+    fd, tmp_name = tempfile.mkstemp(
+        dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp"
+    )
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        if _HAS_FITZ:
+            doc = fitz.open(str(src))
             try:
-                out.insert_pdf(doc, from_page=start, to_page=end - 1)
-                out.save(str(dest), deflate=True)
+                out = fitz.open()
+                try:
+                    out.insert_pdf(doc, from_page=start, to_page=end - 1)
+                    out.save(str(tmp), deflate=True)
+                finally:
+                    out.close()
             finally:
-                out.close()
-        finally:
-            doc.close()
-        return
-
-    # fallback: pypdf
-    reader = PdfReader(str(src))
-    writer = PdfWriter()
-    for i in range(start, end):
-        writer.add_page(reader.pages[i])
-    with open(dest, "wb") as f:
-        writer.write(f)
+                doc.close()
+        else:
+            reader = PdfReader(str(src))
+            writer = PdfWriter()
+            for i in range(start, end):
+                writer.add_page(reader.pages[i])
+            with open(tmp, "wb") as f:
+                writer.write(f)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _save_page_indices(src: Path, page_indices_0based: list[int], dest: Path) -> None:
@@ -119,37 +133,44 @@ def _save_page_indices(src: Path, page_indices_0based: list[int], dest: Path) ->
     将 ``src`` 的任意页（0-based 列表，可非连续/乱序）按序写入新 PDF ``dest``。
 
     越界索引会抛出 ``ValueError``。优先用 pymupdf（逐页 ``insert_pdf``），
-    不可用时回退 pypdf。
+    不可用时回退 pypdf。原子落盘，失败不留半成品。
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if _HAS_FITZ:
-        doc = fitz.open(str(src))
-        try:
-            n = doc.page_count
+    fd, tmp_name = tempfile.mkstemp(
+        dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp"
+    )
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        if _HAS_FITZ:
+            doc = fitz.open(str(src))
+            try:
+                n = doc.page_count
+                for i in page_indices_0based:
+                    if i < 0 or i >= n:
+                        raise ValueError(f"页索引越界: {i}（PDF 共 {n} 页）")
+                out = fitz.open()
+                try:
+                    for i in page_indices_0based:
+                        out.insert_pdf(doc, from_page=i, to_page=i)
+                    out.save(str(tmp), deflate=True)
+                finally:
+                    out.close()
+            finally:
+                doc.close()
+        else:
+            reader = PdfReader(str(src))
+            n = len(reader.pages)
+            writer = PdfWriter()
             for i in page_indices_0based:
                 if i < 0 or i >= n:
                     raise ValueError(f"页索引越界: {i}（PDF 共 {n} 页）")
-            out = fitz.open()
-            try:
-                for i in page_indices_0based:
-                    out.insert_pdf(doc, from_page=i, to_page=i)
-                out.save(str(dest), deflate=True)
-            finally:
-                out.close()
-        finally:
-            doc.close()
-        return
-
-    # fallback: pypdf
-    reader = PdfReader(str(src))
-    n = len(reader.pages)
-    writer = PdfWriter()
-    for i in page_indices_0based:
-        if i < 0 or i >= n:
-            raise ValueError(f"页索引越界: {i}（PDF 共 {n} 页）")
-        writer.add_page(reader.pages[i])
-    with open(dest, "wb") as f:
-        writer.write(f)
+                writer.add_page(reader.pages[i])
+            with open(tmp, "wb") as f:
+                writer.write(f)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def extract_pages_to_pdf(
@@ -169,9 +190,9 @@ def validate_pdf(pdf_path: Path) -> str | None:
     """
     预检 PDF 文件有效性：有效返回 ``None``，否则返回中文错误信息。
 
-    依次检查：文件存在且非空 → 前 1024 字节含 ``%PDF`` 头 → 尾部 1024 字节含
-    ``%%EOF``（截断文件必然缺失；新版 pymupdf 会静默「修复」截断文件并报告
-    页数，不能只靠能否打开来判断）→ 能打开且页数 > 0。
+    依次检查：文件存在且非空 → 前 1024 字节含 ``%PDF`` 头 → 尾部含
+    ``startxref`` 且其后有 ``%%EOF``、偏移未越界（截断文件必然缺失；新版 pymupdf
+    会静默「修复」截断文件并报告页数，不能只靠能否打开来判断）→ 能打开且页数 > 0。
     供命令层在任何网络调用前拦截损坏/伪装成 .pdf 的文件（如反爬站点返回的 HTML）。
     """
     if not pdf_path.exists():
@@ -190,17 +211,25 @@ def validate_pdf(pdf_path: Path) -> str | None:
     if b"%PDF" not in head:
         return f"不是有效的 PDF 文件（缺少 %PDF 头，可能是 HTML 或其他伪装内容）: {pdf_path}"
 
-    # 截断检测：完整 PDF 以 %%EOF 结束。放在打开检查之前——新版 pymupdf
-    # 能「修复」截断文件并报告页数 >= 1，仅靠打开检查对其失效。
+    # 截断检测：完整 PDF 的尾部含 ``startxref <offset>`` 且其后有 ``%%EOF``。
+    # 放在打开检查之前——新版 pymupdf 能「修复」截断文件并报告页数 >= 1，
+    # 仅靠打开检查对其失效。用 64KB 窗口而非严格 1024：兼容带尾随数据的
+    # 生成器产物，同时截断文件必然缺少 startxref 或 %%EOF。
     try:
         size = pdf_path.stat().st_size
         with open(pdf_path, "rb") as f:
-            f.seek(max(0, size - 1024))
+            f.seek(max(0, size - 65536))
             tail = f.read()
     except OSError as e:
         return f"无法读取文件: {pdf_path}（{e}）"
-    if b"%%EOF" not in tail:
-        return f"不是有效的 PDF 文件（结尾缺少 %%EOF，可能被截断）: {pdf_path}"
+    sx = tail.rfind(b"startxref")
+    if sx == -1:
+        return f"不是有效的 PDF 文件（缺少 startxref，可能被截断）: {pdf_path}"
+    m = re.match(rb"startxref\s+(\d+)", tail[sx:])
+    if not m or b"%%EOF" not in tail[sx:]:
+        return f"不是有效的 PDF 文件（结尾不完整，可能被截断）: {pdf_path}"
+    if int(m.group(1)) >= size:
+        return f"不是有效的 PDF 文件（startxref 偏移越界，可能被截断）: {pdf_path}"
 
     try:
         if _HAS_FITZ:
@@ -275,6 +304,46 @@ def chunk_ranges(num_pages: int, pages_per_chunk: int) -> list[tuple[int, int]]:
     return [(s, min(s + ppc, num_pages)) for s in range(0, num_pages, ppc)]
 
 
+def plan_chunk_ranges(
+    num_pages: int,
+    size_bytes: int,
+    page_limit: int,
+    size_limit_bytes: int,
+    target_chunk_pages: int = 0,
+    force_split: bool = False,
+) -> list[tuple[int, int]]:
+    """切分计划的唯一事实源：返回片段页区间列表。
+
+    ``split_pdf_*``（实际切分）与编排层（缓存键的源页码映射）都从本函数取区间，
+    保证「切出来的片段」与「缓存键认为的片段」永远不会错位。
+
+    :param force_split: 为 True 时即使未超硬限制也按计划切分（自适应分片/已判定需切分）
+    """
+    if not force_split and num_pages <= page_limit and size_bytes <= size_limit_bytes:
+        return [(0, num_pages)]
+    pages_per_chunk = compute_pages_per_chunk(
+        num_pages, size_bytes, page_limit, size_limit_bytes, target_chunk_pages
+    )
+    return chunk_ranges(num_pages, pages_per_chunk)
+
+
+def split_pdf_planned(
+    pdf_path: Path,
+    ranges: list[tuple[int, int]],
+    temp_dir: Path,
+) -> list[Path]:
+    """按给定页区间切分 PDF，返回与 ``ranges`` 一一对应的片段路径列表。"""
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    stem = pdf_path.stem
+    output_paths: list[Path] = []
+    for chunk_idx, (start, end) in enumerate(ranges):
+        out_path = temp_dir / f"{stem}_part{chunk_idx}.pdf"
+        _save_page_range(pdf_path, start, end, out_path)
+        output_paths.append(out_path)
+        logger.debug(f"已切分: {out_path.name} (页 {start + 1}-{end})")
+    return output_paths
+
+
 def split_pdf_by_limits(
     pdf_path: Path,
     page_limit: int,
@@ -292,28 +361,16 @@ def split_pdf_by_limits(
     :return: 切分后的 PDF 路径列表，若无需切分则返回 [pdf_path]
     """
     num_pages, size_bytes = get_pdf_info(pdf_path)
+    ranges = plan_chunk_ranges(num_pages, size_bytes, page_limit, size_limit_bytes)
 
     # 无需切分：页数和大小均在限制内
-    if num_pages <= page_limit and size_bytes <= size_limit_bytes:
+    if len(ranges) == 1 and ranges[0] == (0, num_pages):
         return [pdf_path]
 
     logger.info(
         f"PDF 超出限制（{num_pages} 页、{size_bytes / 1024 / 1024:.1f} MB），将自动切分"
     )
-
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    stem = pdf_path.stem
-    pages_per_chunk = compute_pages_per_chunk(
-        num_pages, size_bytes, page_limit, size_limit_bytes
-    )
-
-    output_paths: list[Path] = []
-    for chunk_idx, (start, end) in enumerate(chunk_ranges(num_pages, pages_per_chunk)):
-        out_path = temp_dir / f"{stem}_part{chunk_idx}.pdf"
-        _save_page_range(pdf_path, start, end, out_path)
-        output_paths.append(out_path)
-        logger.debug(f"已切分: {out_path.name} (页 {start + 1}-{end})")
-
+    output_paths = split_pdf_planned(pdf_path, ranges, temp_dir)
     logger.info(f"已切分为 {len(output_paths)} 个片段")
     return output_paths
 
@@ -345,21 +402,15 @@ def split_pdf_adaptive(
     if target_chunk_pages <= 0 or num_pages <= target_chunk_pages:
         return split_pdf_by_limits(pdf_path, page_limit, size_limit_bytes, temp_dir)
 
-    # 未超限且不需要自适应分片的情况已在上面处理
     logger.info(f"自适应分片：{num_pages} 页，目标每片 {target_chunk_pages} 页")
-
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    stem = pdf_path.stem
-    pages_per_chunk = compute_pages_per_chunk(
-        num_pages, size_bytes, page_limit, size_limit_bytes, target_chunk_pages
+    ranges = plan_chunk_ranges(
+        num_pages,
+        size_bytes,
+        page_limit,
+        size_limit_bytes,
+        target_chunk_pages,
+        force_split=True,
     )
-
-    output_paths: list[Path] = []
-    for chunk_idx, (start, end) in enumerate(chunk_ranges(num_pages, pages_per_chunk)):
-        out_path = temp_dir / f"{stem}_part{chunk_idx}.pdf"
-        _save_page_range(pdf_path, start, end, out_path)
-        output_paths.append(out_path)
-        logger.debug(f"已切分: {out_path.name} (页 {start + 1}-{end})")
-
+    output_paths = split_pdf_planned(pdf_path, ranges, temp_dir)
     logger.info(f"自适应分片完成：{len(output_paths)} 个片段")
     return output_paths

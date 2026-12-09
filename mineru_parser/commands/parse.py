@@ -24,7 +24,7 @@ from mineru_parser.console import (
 )
 from mineru_parser.core.orchestrator import orchestrate_parse
 from mineru_parser.engines.cache import cache_group_dir, compute_source_hash
-from mineru_parser.engines.pdf_splitter import validate_pdf
+from mineru_parser.engines.pdf_splitter import get_pdf_info, validate_pdf
 from mineru_parser.engines.utils import resolve_input_to_pdf
 from mineru_parser.logging_setup import log_run_result
 from mineru_parser.models.params import ParseParams, RunContext
@@ -60,7 +60,7 @@ def parse_cmd(
         "--pages",
         help="仅解析指定页码（从 1 计数），多个区间用逗号分隔，例如 10-20,30-40；超出总页数会自动裁剪并告警",
     ),
-    target_chunk_pages: int = typer.Option(
+    target_chunk_pages: int | None = typer.Option(
         None,
         "--target-chunk-pages",
         help="自适应分片目标页数（0=仅超限切分，默认从配置读取；>0=始终切分到此大小以并发加速）",
@@ -81,7 +81,9 @@ def parse_cmd(
     rc: RunContext = ctx.obj
     resolve_subcommand_config(rc, config_path)
     cfg = rc.config
-    validate_token(token or cfg.token, quiet=rc.quiet)
+    # dry-run 不需要凭据；其余模式先校验 token（保持「配置先于输入」的既有语义）
+    if not rc.dry_run:
+        validate_token(token or cfg.token, quiet=rc.quiet)
 
     # 子命令 --no-cache 与全局 --no-cache 取并集
     disable_cache = rc.no_cache or no_cache
@@ -139,16 +141,18 @@ def parse_cmd(
             output_dir = p.parent / p.stem
             md_name = "full.md"
 
-    # -f 强制语义（真正生效）：输出目录已存在且非空时，未加 -f 直接报错退出。
-    # 即便加了 -f，编排层也只覆盖本轮产物（md/images），不会删除目录中其他文件。
-    if output_dir.exists() and any(output_dir.iterdir()) and not (force or rc.force):
+    if (
+        output is not None
+        and output.exists()
+        and output.is_file()
+        and output.suffix != ".md"
+    ):
         print_error(
-            f"输出目录已存在且非空: {output_dir}（使用 -f/--force 强制覆盖）",
+            f"-o 指向的是文件而非目录: {output}（输出 Markdown 文件请用 .md 后缀）",
             quiet=rc.quiet,
         )
         log_run_result(False, None, 0.0)
         raise typer.Exit(1)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     md_opts = build_md_options(
         rc,
@@ -174,6 +178,42 @@ def parse_cmd(
             )
         except FileNotFoundError:
             cache_group = None
+
+    # dry-run：只预览，不创建输出目录、不校验 token、不调用 API、不消耗额度
+    if rc.dry_run:
+        console.print(
+            render_run_header(
+                input_path=str(input_path),
+                model=model_version,
+                output_dir=output_dir,
+                pages=pages,
+                target_chunk_pages=chunk_pages,
+                dry_run=True,
+                log_path=rc.log_path,
+                cache_dir=cache_group,
+            )
+        )
+        try:
+            num_pages, size_bytes = get_pdf_info(pdf_path)
+            console.print(
+                f"[muted]共 {num_pages} 页，{size_bytes / 1024 / 1024:.1f} MB；"
+                "未实际调用 API[/]"
+            )
+        except Exception as e:  # noqa: BLE001 — 预览信息失败不影响 dry-run 本身
+            logger.warning(f"读取 PDF 信息失败: {e}")
+        log_run_result(True, None, 0.0)
+        raise typer.Exit(0)
+
+    # -f 强制语义（真正生效）：输出目录已存在且非空时，未加 -f 直接报错退出。
+    # 即便加了 -f，编排层也只覆盖本轮产物（md/images），不会删除目录中其他文件。
+    if output_dir.exists() and any(output_dir.iterdir()) and not (force or rc.force):
+        print_error(
+            f"输出目录已存在且非空: {output_dir}（使用 -f/--force 强制覆盖）",
+            quiet=rc.quiet,
+        )
+        log_run_result(False, None, 0.0)
+        raise typer.Exit(1)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     params = ParseParams(
         pdf_path=pdf_path,

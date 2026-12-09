@@ -184,12 +184,19 @@ class TestParseCommand:
         assert "--no-cache" in result.output
 
     def test_parse_failure_exits_error(self, tmp_path: Path) -> None:
+        from mineru_parser.errors import ParseError
+
         pdf = tmp_path / "paper.pdf"
         _make_pdf(pdf)
-        with patch("mineru_parser.commands.parse.orchestrate_parse", return_value=None):
+        with patch(
+            "mineru_parser.commands.parse.orchestrate_parse",
+            side_effect=ParseError("上游服务返回失败原因"),
+        ):
             result = _invoke(["parse", str(pdf)], tmp_path)
         assert result.exit_code == 1
-        assert "解析失败" in result.output
+        # 失败原因输出到 stderr（quiet 感知），不能被吞掉
+        combined = result.output + getattr(result, "stderr", "")
+        assert "上游服务返回失败原因" in combined
 
 
 # ==================== batch ====================
@@ -449,3 +456,70 @@ class TestBatchOutputLayout:
         assert result.exit_code == 0
         params = mock_run.call_args.args[0][0]
         assert params.output_dir == out_dir / "a"
+
+
+def test_parse_dry_run_does_not_call_api(tmp_path: Path) -> None:
+    """parse --dry-run 只预览：不调用 orchestrate_parse、不创建输出目录。"""
+    pdf = tmp_path / "paper.pdf"
+    _make_pdf(pdf)
+    with patch("mineru_parser.commands.parse.orchestrate_parse") as mock_orch:
+        result = _invoke(["--dry-run", "parse", str(pdf)], tmp_path, token="")
+    assert result.exit_code == 0
+    assert "DRY RUN" in result.output
+    mock_orch.assert_not_called()
+    assert not (tmp_path / "paper").exists()
+
+
+def test_parse_existing_output_dir_requires_force(tmp_path: Path) -> None:
+    """输出目录非空且未加 -f：报错退出，不覆盖用户文件。"""
+    pdf = tmp_path / "paper.pdf"
+    _make_pdf(pdf)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "keep.txt").write_text("user data", encoding="utf-8")
+    with patch("mineru_parser.commands.parse.orchestrate_parse") as mock_orch:
+        result = _invoke(["parse", str(pdf), "-o", str(out)], tmp_path)
+    assert result.exit_code == 1
+    combined = result.output + getattr(result, "stderr", "")
+    assert "已存在且非空" in combined
+    mock_orch.assert_not_called()
+    assert (out / "keep.txt").read_text(encoding="utf-8") == "user data"
+
+
+def test_batch_recursive_mirrors_directory_structure(tmp_path: Path) -> None:
+    """递归输入时镜像相对目录：不同子目录的同名 PDF 不再写到同一输出目录。"""
+    root = tmp_path / "pdfs"
+    (root / "2023").mkdir(parents=True)
+    (root / "2024").mkdir()
+    _make_pdf(root / "2023" / "paper.pdf")
+    _make_pdf(root / "2024" / "paper.pdf")
+    out = tmp_path / "out"
+
+    with patch("mineru_parser.commands.batch.run_batch", return_value=[]) as mock_run:
+        result = _invoke(["batch", "-r", "-i", str(root), "-o", str(out)], tmp_path)
+
+    assert result.exit_code == 0
+    out_dirs = [p.output_dir for p in mock_run.call_args.args[0]]
+    assert len(out_dirs) == 2
+    assert len(set(out_dirs)) == 2, f"同名 PDF 输出目录冲突: {out_dirs}"
+    assert out / "2023" / "paper" in out_dirs
+    assert out / "2024" / "paper" in out_dirs
+
+
+def test_batch_missing_input_exits_error(tmp_path: Path) -> None:
+    """输入路径不存在：退出码 1（不能当作「没有 PDF」成功）。"""
+    result = _invoke(["batch", "-i", str(tmp_path / "nope")], tmp_path)
+    assert result.exit_code == 1
+    assert "不存在" in result.output
+
+
+def test_parse_output_existing_non_md_file_exits_error(tmp_path: Path) -> None:
+    """-o 指向已存在的非 .md 文件：给出可读错误而非 NotADirectoryError。"""
+    pdf = tmp_path / "paper.pdf"
+    _make_pdf(pdf)
+    existing = tmp_path / "existing.txt"
+    existing.write_text("x", encoding="utf-8")
+
+    result = _invoke(["parse", str(pdf), "-o", str(existing)], tmp_path)
+    assert result.exit_code == 1
+    assert "文件而非目录" in result.output

@@ -20,7 +20,7 @@
 | `main.py` + `commands/` | Typer + Rich，只做人的 I/O；命令函数保持薄：解析参数 → 解析配置 → 调编排 → Rich 渲染 → 记日志 | 不写业务逻辑 |
 | `core/` | 业务编排：HTTP 传输、单 PDF 解析 + 自动分片、并发批处理 | 使用 loguru，**从不使用 Rich** |
 | `models/` | Pydantic v2 配置与 DTO（`ParseParams` / `RunContext` / `ParseResult`） | — |
-| `engines/` | 可复用纯逻辑：splitter / json_parser / markdown / images / cache / state / utils | 不耦合 CLI / Rich / 日志 |
+| `engines/` | 可复用纯逻辑：splitter / json_parser / markdown / images / figure_recrop / cache / state / fs / archives / utils | 不耦合 CLI / Rich / 人机输出（loguru 日志可用） |
 | `console.py` | Rich `Console` 单例与渲染助手（`render_run_header` / `render_result_panel` / `render_dry_run_table` / `render_batch_summary` 等）及 `RichProgressReporter`（取代 tqdm） | — |
 | `logging_setup.py` | loguru 按次文件 sink：`~/.cache/mineru_parser/logs/YYYY-MM-DD/YYYY-MM-DD_HHMMSS.log`，含 `=== RUN START ===` / `=== RUN END ===` 与分阶段耗时 | — |
 | `errors.py` | `MineruError` 异常层次 | — |
@@ -29,13 +29,13 @@
 
 Pydantic v2 模型（`RootConfig` 聚合 `ApiConfig` / `SplitConfig` / `CacheConfig` / `MarkdownConfig` / `OutputConfig` / `BatchConfig` / `PdfDownloadConfig` / `DownloadConfig` / `ConfigMeta`），**严格优先级**（后者覆盖前者）：
 
-1. `mineru_parser/default_config.yml`（打包默认，必需）
+1. `mineru_parser/default_config.yml`（打包默认，必需，唯一默认值来源）
 2. 当前目录 `config.yml`（用户项目配置）
 3. 环境变量 `MINERU_TOKEN`
-4. 命令行 `-c/--config` 指定文件
+4. 命令行 `-c/--config` 指定文件（可多层：主命令在前、子命令在后，依次叠加）
 5. 命令行 `-t/--token`（仅 token）
 
-Pydantic 校验类型与正整数、展开 `cache.dir` 中的 `~`、拒绝未知键（`extra="forbid"`）。`RootConfig` 暴露约 30 个扁平 `@property`（如 `cfg.cache_dir`、`cfg.api_rate_limit`），让 engines / 编排层读取点保持简单。
+Pydantic 校验类型与正整数、展开 `cache.dir` 中的 `~`、拒绝未知键（`extra="forbid"`）。`RootConfig` 暴露约 30 个扁平 `@property`（如 `cfg.cache_dir`、`cfg.api_rate_limit`），让 engines / 编排层读取点保持简单。**模型字段默认值必须与 `default_config.yml` 一致**；README 不复述具体数值。版本号唯一事实源为 `mineru_parser/_version.py`（`pyproject.toml` 动态读取）。
 
 ### 2.3 CLI 结构
 
@@ -61,7 +61,7 @@ orchestrate_parse(params, ctx) (core/orchestrator.py)
 
 - `orchestrate_parse(params, ctx)`：单 PDF + 自动分片（旧 25 位置参数已收进 `ParseParams`）；失败**抛 `ParseError`**，成功返回 Markdown 字符串（`str | None` 契约自 v2.2.0 起废除）；分片路径失败携带失败片段数与首条错误信息。
 - `parse_pdf_via_api()`：单片段 upload→poll→download→build 并缓存；任何失败抛 `ParseError`（poll 的服务端 `err_msg` 向上传播）。
-- `_clean_output_dir()`：只保留 `*.md` + `images/`（或配置的图片目录）。
+- `_publish_outputs(produced_dir, output_dir)`：只把本轮产物（md + images/）移入目标目录，**绝不删除**目标目录中的既有内容（防误删用户文件）；同名文件覆盖、`images/` 逐文件合并。
 - `core/api_client.py` + `core/http.py`：`apply_upload_urls` / `upload_file_to_url` / `poll_batch_result` / `download_zip`（`allow_insecure_fallback`，不做全局警告抑制）。`poll_batch_result` 在 `state=failed`（带服务端 `err_msg`）、超时、`done` 但无 `full_zip_url` 时一律抛 `ParseError`，不再返回 `None`。
 - `engines/pdf_splitter.py:validate_pdf(path) -> str | None`：预检（大小、`%PDF` 魔数、可打开且 >0 页），在 `parse` / `batch` 任何网络调用前接线。
 - `get_session()` / `close_session()`：线程本地 `requests.Session()` + `HTTPAdapter` 连接池；`atexit` 注册清理。所有 HTTP 函数接受可选 `session` 参数复用连接；瞬时错误用指数退避 + 抖动重试。
@@ -103,7 +103,7 @@ orchestrate_parse(params, ctx) (core/orchestrator.py)
 
 ### 3.6 其他流程
 
-- `--dry-run`：只预览文件数 / 总页数 / 总大小 / 模型 / 输出目录，不调用 API，用于核对批量配置与估算成本。
+- `--dry-run`：只预览文件数 / 总页数 / 总大小 / 模型 / 输出目录，不调用 API，用于核对批量配置与估算成本；`parse` / `batch` 均生效，不要求 token、不创建输出目录。
 - 图片：只保留 Markdown 引用的图片，统一重命名 `image_XX.png`，存于 `{output_dir}/images/`；目录名由 `output.images_dir` 配置（v2.2.0 起所有路径生效，含单 PDF 构建路径），且必须是单一路径段。
 - 错误呈现：命令层错误经 `console.print_error(msg, quiet=...)` 输出到 **stderr**（普通模式 Rich 面板，`-q` 下单行纯文本但仍显示失败原因）；`commands/_shared.py:fail_run(msg, rc, elapsed)` 为统一失败退出助手（打印 → `log_run_result` → `typer.Exit(1)`），退出码保持二值 0/1。
 
@@ -111,12 +111,25 @@ orchestrate_parse(params, ctx) (core/orchestrator.py)
 
 - Token 只可经配置文件、`MINERU_TOKEN`、`-t` 提供；**真实 Token 永不入库**，发布前确认 `config.yml` 的 `api.token` 为空，勿上传本地缓存 / 测试产物 / 解析结果，建议定期轮换。
 - 不手工编辑 `config.yml`、`uv.lock`、`.mineru_batch_state.db` 与缓存目录里的产物。
-- 不恢复全局信号量单例；并发只能经 `RunContext.rate_limiter`。
+- 不恢复全局信号量单例；并发只能经 `RunContext.rate_limiter`（未切分路径同样须获取）。
 - 不把失败变成 `None` 返回或静默成功：失败必须抛 `ParseError` 并带服务端错误信息。
 - 不在 `engines/` 引入 CLI / Rich / 日志耦合，不在 `core/` 使用 Rich，不把业务逻辑塞进 `commands/`。
-- 修改文档输出逻辑、缓存键、图片命名、输出布局时**必须补或更新测试**（`test/` 下按主题分文件：`test_config.py`、`test_pdf_splitter.py`、`test_markdown.py`、`test_figure_recrop.py`、`test_json_parser.py`、`test_image_processor.py`、`test_api.py`、`test_orchestrator.py`、`test_cli.py`、`test_cache.py`、`test_state.py`、`test_progress.py`、`test_logging.py`）。
+- 修改文档输出逻辑、缓存键、图片命名、输出布局时**必须补或更新测试**（`test/` 下按主题分文件：`test_config.py`、`test_pdf_splitter.py`、`test_markdown.py`、`test_figure_recrop.py`、`test_json_parser.py`、`test_image_processor.py`、`test_api.py`、`test_orchestrator.py`、`test_batch.py`、`test_cli.py`、`test_cache.py`、`test_state.py`、`test_progress.py`、`test_logging.py`、`test_fs.py`、`test_utils.py`、`test_architecture.py`）。
 - git：本目录是独立 git 仓库；提交用 conventional commits；密钥、缓存、解析产物禁止入库（见 `CONTRIBUTING.md` 与工作区密钥纪律）。
+
+### 4.1 健壮性不变式（历次线上问题的统一防线）
+
+外部数据一律先校验再使用，任何一处都不得把「库没报错」当成「数据有效」：
+
+- **类型守卫**：API 响应、`content_list` JSON、`layout.json`、HTML 表格属性、zip 内容在进入业务逻辑前检查类型/字段；缺失或类型不符时降级、跳过或抛 `ParseError`，禁止裸抛 `KeyError` / `AttributeError` / `ValueError`。
+- **结构完整性**：缓存与下载的 zip 必须经 `engines/archives.is_valid_zip`；PDF 必须经 `validate_pdf`（存在、`%PDF` 头、尾部 `%%EOF`、可打开且页数 > 0）。这两类检查放在编排入口，不只放在命令层。
+- **原子落盘**：所有可能被复用的产物（缓存 zip、输出 md、下载 PDF、切分片段、图片、zip 副本）走 `engines/fs.py` 的 `atomic_write_bytes/text`；禁止直接 `write_bytes` 覆盖。
+- **失败契约**：传输函数用 `None`/`False` 表示失败时，调用方必须立即以 `ParseError` 终止；不得把失败值继续传给下一步。
+- **线程收尾**：worker 只关闭自己的线程 session（`close_session`）；进程级 `close_all_sessions` 仅限 `atexit`。
+- **单一事实源**：切分边界只由 `plan_chunk_ranges` 产生（实际切分与缓存键映射同源）；版本号只在 `mineru_parser/_version.py`；配置默认值以 `default_config.yml` 为准，模型默认值必须与之一致，README 不复述具体数值。
+- **日志安全**：可能含 token / 签名 URL 的文本进日志前必须脱敏（`scrub_sensitive_args`）；loguru `diagnose` 永远关闭。
 
 ## 五、变更记录
 
+- 2026-12-10：新增 §4.1 健壮性不变式（外部数据校验、原子落盘、失败契约、线程收尾、单一事实源、日志安全）；测试模块清单补 `test_fs.py` / `test_utils.py`。
 - 2026-11-25：`CLAUDE.md` 改名为 `AGENTS.md` 并按三件套模板改写；从原文件与 `README.md` 抽出规则、分层契约与机制说明新建本文；README 补文档导航与权威源指针。

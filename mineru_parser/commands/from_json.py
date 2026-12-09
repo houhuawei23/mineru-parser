@@ -37,6 +37,11 @@ def from_json_cmd(
         log_run_result(False, None, 0.0)
         raise typer.Exit(1)
 
+    if rc.dry_run:
+        console.print(f"[DRY RUN] 将从 {input_dir} 重新生成 Markdown，不写入文件")
+        log_run_result(True, None, 0.0)
+        raise typer.Exit(0)
+
     cfg = rc.config
     md_opts = build_md_options(
         rc,

@@ -28,8 +28,10 @@ def resolve_subcommand_config(rc: RunContext, config_path: Path | None) -> RunCo
     # 延迟导入避免循环
     from mineru_parser.models.config import load_config
 
+    # 主命令 -c 与子命令 -c 叠加（后者优先），而不是从零重载丢掉主命令的层
+    paths = [p for p in (rc.cli_config_path, config_path) if p is not None]
     try:
-        rc.config = load_config(config_path)
+        rc.config = load_config(paths)
     except Exception as e:  # ConfigError
         print_error(str(e), quiet=rc.quiet)
         raise typer.Exit(1) from e

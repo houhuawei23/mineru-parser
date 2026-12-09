@@ -152,3 +152,53 @@ def test_corrupt_state_db_unknown_status_treated_as_pending(tmp_path: Path) -> N
         job = state.get_job("/x/weird.pdf")
         assert job is not None
         assert job.status is JobStatus.PENDING
+
+
+def test_summary_tolerates_unknown_status(tmp_path: Path) -> None:
+    """状态库里有未知状态（手改/旧版本）时，汇总不应 KeyError。"""
+    with BatchStateManager(tmp_path / "state.db") as state:
+        state.create_job("/x/a.pdf")
+        conn = state._get_connection()
+        conn.execute(
+            "UPDATE batch_jobs SET status = 'weird' WHERE file_path = ?", ("/x/a.pdf",)
+        )
+        conn.commit()
+        summary = state.get_summary()
+        assert summary["weird"] == 1
+
+
+def test_try_start_job_atomic_across_instances(tmp_path: Path) -> None:
+    """两个实例（模拟两个进程）同时认领同一任务：只能有一个成功。"""
+    import threading
+
+    db = tmp_path / "state.db"
+    mgr_a = BatchStateManager(db)
+    mgr_b = BatchStateManager(db)
+    mgr_a.create_job("/x/race.pdf")
+
+    results: dict[str, bool] = {}
+    barrier = threading.Barrier(2)
+
+    def claim(name: str, mgr: BatchStateManager) -> None:
+        barrier.wait()
+        results[name] = mgr.try_start_job("/x/race.pdf", resume=False)
+
+    threads = [
+        threading.Thread(target=claim, args=("a", mgr_a)),
+        threading.Thread(target=claim, args=("b", mgr_b)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sorted(results.values()) == [False, True]
+
+
+def test_force_can_reclaim_running(tmp_path: Path) -> None:
+    """-f 强制模式允许覆盖新鲜的 RUNNING；非强制则跳过。"""
+    with BatchStateManager(tmp_path / "state.db") as state:
+        state.create_job("/x/a.pdf")
+        state.update_job("/x/a.pdf", JobStatus.RUNNING)
+        assert state.try_start_job("/x/a.pdf", resume=False, force=False) is False
+        assert state.try_start_job("/x/a.pdf", resume=False, force=True) is True

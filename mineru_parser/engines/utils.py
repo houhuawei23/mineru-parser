@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -61,13 +62,18 @@ def download_pdf_from_url(
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     }
-    tmp_path = save_path.with_name(save_path.name + ".part")
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    # 唯一临时名：并发下载同一 URL 时互不覆盖/互不删除
+    fd, tmp_name = tempfile.mkstemp(
+        dir=save_path.parent, prefix=f".{save_path.name}.", suffix=".part"
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
     try:
         with requests.get(
             pdf_url, headers=headers, timeout=timeout, stream=True
         ) as resp:
             resp.raise_for_status()
-            save_path.parent.mkdir(parents=True, exist_ok=True)
             total = 0
             with open(tmp_path, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK_SIZE):
@@ -82,6 +88,12 @@ def download_pdf_from_url(
                     f.write(chunk)
             if total < _MIN_PDF_BYTES:
                 logger.warning("下载内容过短，可能不是有效 PDF")
+                return False
+            # 长度够也可能是 HTML 错误页：与 validate_pdf 同一判据（%PDF 魔数）
+            with open(tmp_path, "rb") as f:
+                head = f.read(1024)
+            if b"%PDF" not in head:
+                logger.warning("下载内容不是 PDF（缺少 %PDF 头），已丢弃")
                 return False
             os.replace(tmp_path, save_path)
         logger.info(f"已下载 PDF: {save_path} ({total / 1024:.1f} KB)")

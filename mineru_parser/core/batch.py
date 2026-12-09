@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import cast
 
 from loguru import logger
 
-from mineru_parser.core.http import close_all_sessions
+from mineru_parser.core.http import close_session
 from mineru_parser.core.orchestrator import orchestrate_parse
 from mineru_parser.core.result import ParseResult
 from mineru_parser.errors import ParseError
@@ -64,14 +65,21 @@ def run_batch(
                 elapsed=time.perf_counter() - t0,
                 error=str(e),
             )
-        if on_complete is not None:
-            on_complete(idx, results[idx])
+        try:
+            if on_complete is not None:
+                on_complete(idx, results[idx])
+        finally:
+            # 只回收本线程自己的 session；不能用进程级 close_all_sessions，
+            # 否则会关掉其他并发文件线程仍在使用的 session。
+            close_session()
 
     with ThreadPoolExecutor(max_workers=max(1, batch_concurrency)) as ex:
         futures = [ex.submit(process_one, i, p) for i, p in enumerate(tasks)]
         for fut in as_completed(futures):
             fut.result()  # 传播线程内未捕获异常
-    # 工作线程是一次性的：回收其线程本地 session（保留当前线程自己的）
-    close_all_sessions(exclude_current=True)
 
-    return [r for r in results if r is not None]
+    missing = [i for i, r in enumerate(results) if r is None]
+    if missing:
+        # 契约：与 tasks 等长、按索引对齐；缺位是内部错误，不能静默过滤缩短列表
+        raise RuntimeError(f"批量结果缺失（内部错误）: 索引 {missing}")
+    return cast(list[ParseResult], results)

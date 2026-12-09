@@ -6,7 +6,6 @@ import atexit
 import threading
 
 import requests
-from loguru import logger
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -36,6 +35,9 @@ def get_session(
             total=max_retries,
             backoff_factor=1,
             status_forcelist=[429, 500, 502, 503, 504],
+            # 默认只重试幂等方法；本客户端的所有请求（申请链接 POST、上传 PUT、
+            # 轮询/下载 GET）都可安全重试，故放开方法限制。
+            allowed_methods=None,
         )
         adapter = HTTPAdapter(
             pool_connections=pool_connections,
@@ -63,7 +65,9 @@ def close_session() -> None:
 def close_all_sessions(*, exclude_current: bool = False) -> int:
     """关闭所有已注册的 session，返回关闭数量。
 
-    用于线程池收尾时回收**工作线程**的线程本地 session，避免连接泄漏。
+    **仅用于进程退出**（``atexit``）：它会跨线程关闭 session，正在运行的线程
+    若仍持有自己的 thread-local 引用会拿到已关闭对象。运行期收尾请在每个线程内
+    调用 :func:`close_session`。
 
     :param exclude_current: 为 True 时保留当前线程的 session（其余线程的全部关闭）
     """
@@ -85,8 +89,3 @@ def close_all_sessions(*, exclude_current: bool = False) -> int:
 
 # 进程退出时回收全部 session（含已退出的工作线程遗留的），避免连接泄漏告警
 atexit.register(close_all_sessions)
-
-
-def log_http_error(label: str, exc: Exception) -> None:
-    """统一的 HTTP 异常日志辅助。"""
-    logger.error(f"{label}: {exc}")

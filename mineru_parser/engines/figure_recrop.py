@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from loguru import logger
@@ -57,13 +59,33 @@ _FIGURE_TYPES = {"image", "chart", "table"}
 
 
 def _find_file(root: Path, name: str) -> Path | None:
-    """在目录中查找文件名（先按 zip 布局直猜，失败再递归）。"""
-    direct = root / name
-    if direct.exists() and direct.is_file():
+    """在目录中查找文件名（先按 zip 布局直猜，失败再递归）。
+
+    结果必须位于 ``root`` 内：``name`` 来自 zip 内的 layout.json / markdown，
+    可能是绝对路径或含 ``..``，绝不能借此读写解压目录之外的文件。
+    """
+    root_resolved = root.resolve()
+
+    def _confined(p: Path) -> Path | None:
+        try:
+            resolved = p.resolve()
+        except OSError:
+            return None
+        if resolved.is_relative_to(root_resolved) and resolved.is_file():
+            return resolved
+        return None
+
+    direct = _confined(root / name)
+    if direct is not None:
         return direct
-    for p in root.rglob(name):
-        if p.is_file():
-            return p
+    # 绝对路径/越界路径不允许再走递归兜底（只按 basename 在 root 内搜索）
+    base_name = Path(name).name
+    if not base_name:
+        return None
+    for p in root.rglob(base_name):
+        found = _confined(p)
+        if found is not None:
+            return found
     return None
 
 
@@ -157,20 +179,29 @@ def _content_trim(img: Image.Image) -> Image.Image | None:
     bb = mask.getbbox()  # 非白内容的外接框
     if bb is None:  # 全白（渲染异常），放弃
         return None
-    l, t, r, b = bb
-    l = max(0, l - _TRIM_PAD_PX)
-    t = max(0, t - _TRIM_PAD_PX)
-    r = min(img.size[0], r + _TRIM_PAD_PX)
-    b = min(img.size[1], b + _TRIM_PAD_PX)
-    return img.crop((l, t, r, b))
+    left, top, right, bottom = bb
+    left = max(0, left - _TRIM_PAD_PX)
+    top = max(0, top - _TRIM_PAD_PX)
+    right = min(img.size[0], right + _TRIM_PAD_PX)
+    bottom = min(img.size[1], bottom + _TRIM_PAD_PX)
+    return img.crop((left, top, right, bottom))
 
 
 def _save_same_format(img: Image.Image, dest: Path) -> None:
-    """按原扩展名保存（服务端产出为 .jpg；后续 process_images 统一转 PNG）。"""
-    if dest.suffix.lower() in (".jpg", ".jpeg"):
-        img.convert("RGB").save(dest, "JPEG", quality=95)
-    else:
-        img.save(dest, "PNG")
+    """按原扩展名原子保存（服务端产出为 .jpg；后续 process_images 统一转 PNG）。"""
+    fd, tmp_name = tempfile.mkstemp(
+        dir=dest.parent, prefix=f".{dest.name}.", suffix=dest.suffix or ".tmp"
+    )
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        if dest.suffix.lower() in (".jpg", ".jpeg"):
+            img.convert("RGB").save(tmp, "JPEG", quality=95)
+        else:
+            img.save(tmp, "PNG")
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def recrop_figures(temp_extract_dir: Path, dpi: int = RENDER_DPI) -> int:
@@ -190,36 +221,54 @@ def recrop_figures(temp_extract_dir: Path, dpi: int = RENDER_DPI) -> int:
 
     try:
         data = json.loads(layout_path.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"读取 layout.json 失败，跳过图形重裁剪: {e}")
+        return 0
+    if not isinstance(data, dict):
+        logger.warning("layout.json 根节点不是对象，跳过图形重裁剪")
+        return 0
+    try:
         doc = _fitz.open(str(origin_path))
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"读取 layout.json / origin.pdf 失败，跳过图形重裁剪: {e}")
+        logger.warning(f"打开 origin.pdf 失败，跳过图形重裁剪: {e}")
         return 0
 
     fixed = 0
+    pages = data.get("pdf_info") or []
     try:
-        for page_idx, page in enumerate(data.get("pdf_info", [])):
+        if not isinstance(pages, list):
+            logger.warning("layout.json 的 pdf_info 不是列表，跳过图形重裁剪")
+            return 0
+        for page_idx, page in enumerate(pages):
             if page_idx >= doc.page_count:
                 break
+            if not isinstance(page, dict):
+                continue
             fitz_page = doc[page_idx]
             page_rect = fitz_page.rect
-            for body_bbox, img_path in _iter_figure_images(page):
-                if not body_bbox or len(body_bbox) != 4:
-                    continue
-                src = _find_file(temp_extract_dir, img_path)
-                if src is None:
-                    logger.debug(f"重裁剪跳过：找不到图片文件 {img_path}")
-                    continue
-                # 扩张障碍：全页 block/子块 bbox，剔除自身 body，避免自我限制
-                others = [
-                    b
-                    for b in _collect_bboxes(page)
-                    if list(map(float, b)) != list(map(float, body_bbox))
-                ]
-                try:
-                    if _recrop_one(fitz_page, page_rect, body_bbox, others, src, dpi):
-                        fixed += 1
-                except Exception as e:  # noqa: BLE001 — 单图失败不影响其余
-                    logger.warning(f"重裁剪失败 {img_path}: {e}")
+            try:
+                for body_bbox, img_path in _iter_figure_images(page):
+                    if not body_bbox or len(body_bbox) != 4:
+                        continue
+                    src = _find_file(temp_extract_dir, img_path)
+                    if src is None:
+                        logger.debug(f"重裁剪跳过：找不到图片文件 {img_path}")
+                        continue
+                    # 扩张障碍：全页 block/子块 bbox，剔除自身 body，避免自我限制
+                    others = [
+                        b
+                        for b in _collect_bboxes(page)
+                        if list(map(float, b)) != list(map(float, body_bbox))
+                    ]
+                    try:
+                        if _recrop_one(
+                            fitz_page, page_rect, body_bbox, others, src, dpi
+                        ):
+                            fixed += 1
+                    except Exception as e:  # noqa: BLE001 — 单图失败不影响其余
+                        logger.warning(f"重裁剪失败 {img_path}: {e}")
+            except Exception as e:  # noqa: BLE001 — 单页结构异常不影响其余页
+                logger.warning(f"第 {page_idx + 1} 页重裁剪失败，跳过: {e}")
     finally:
         doc.close()
     if fixed:

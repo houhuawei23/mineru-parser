@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 import pytest
@@ -205,3 +204,38 @@ def test_real_cache_zip_recrop(tmp_path: Path):
     assert fixed >= 1
     recropped = Image.open(src)
     assert recropped.size[0] > orig_w, "出血箭头应使宽度增加"
+
+
+def test_malformed_layout_root_is_noop(tmp_path: Path):
+    """layout.json 根节点不是对象：告警并跳过，不抛异常。"""
+    d = tmp_path / "malformed"
+    d.mkdir()
+    _make_pdf(d / "x_origin.pdf", line_x0=50, line_x1=545)
+    (d / "layout.json").write_text("[1, 2, 3]", encoding="utf-8")
+    assert recrop_figures(d) == 0
+
+
+def test_non_dict_page_entries_are_skipped(tmp_path: Path):
+    """pdf_info 中混入非对象页条目：跳过该页，不影响整体。"""
+    d = tmp_path / "mixed"
+    d.mkdir()
+    _make_pdf(d / "x_origin.pdf", line_x0=50, line_x1=545)
+    (d / "layout.json").write_text(
+        json.dumps({"pdf_info": ["bad", 42, None]}), encoding="utf-8"
+    )
+    assert recrop_figures(d) == 0
+
+
+def test_image_path_cannot_escape_extract_dir(tmp_path: Path):
+    """layout.json 的 image_path 指向解压目录外：拒绝，绝不覆写外部文件。"""
+    victim = tmp_path / "victim.jpg"
+    Image.new("RGB", (30, 30), color="blue").save(victim, "JPEG")
+    before = victim.read_bytes()
+
+    d = tmp_path / "work"
+    d.mkdir()
+    _make_pdf(d / "x_origin.pdf", line_x0=50, line_x1=545)
+    (d / "layout.json").write_text(_make_layout(str(victim)), encoding="utf-8")
+
+    assert recrop_figures(d) == 0
+    assert victim.read_bytes() == before

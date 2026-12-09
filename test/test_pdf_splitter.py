@@ -1,5 +1,7 @@
 """pdf_splitter 页码解析与切分测试。"""
 
+from pathlib import Path
+
 import pytest
 
 from mineru_parser.engines.pdf_splitter import (
@@ -287,3 +289,28 @@ class TestValidatePdf:
         from mineru_parser.engines.pdf_splitter import validate_pdf
 
         assert validate_pdf(p) is not None
+
+
+def test_validate_pdf_zero_pages(tmp_path: Path) -> None:
+    """0 页 PDF：预检返回「页数为 0」而不是通过。"""
+    from pypdf import PdfWriter
+
+    from mineru_parser.engines.pdf_splitter import validate_pdf
+
+    empty = tmp_path / "empty.pdf"
+    with open(empty, "wb") as f:
+        PdfWriter().write(f)
+
+    err = validate_pdf(empty)
+    assert err is not None
+    assert "页数为 0" in err
+
+
+def test_trailing_junk_after_eof_still_valid(tmp_path: Path) -> None:
+    """合法 PDF 后追加尾随数据：仍应通过预检（不能被 %%EOF 窗口误杀）。"""
+    from mineru_parser.engines.pdf_splitter import validate_pdf
+
+    p = tmp_path / "junk.pdf"
+    _make_pdf(p, 2)
+    p.write_bytes(p.read_bytes() + b"J" * 2000)
+    assert validate_pdf(p) is None

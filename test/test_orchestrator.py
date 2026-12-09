@@ -106,6 +106,7 @@ def test_split_pdf_cache_roundtrip(tmp_path: Path) -> None:
 
     api_calls = {"apply": 0, "download": 0}
     events: list[tuple[str, dict]] = []
+    downloaded_zip = _make_zip_bytes()
 
     def fake_apply(*a, **kw):
         api_calls["apply"] += 1
@@ -117,7 +118,7 @@ def test_split_pdf_cache_roundtrip(tmp_path: Path) -> None:
 
     def fake_download(*a, **kw):
         api_calls["download"] += 1
-        return _make_zip_bytes()
+        return downloaded_zip
 
     def track(phase: str, info: dict) -> None:
         events.append((phase, info))
@@ -139,7 +140,7 @@ def test_split_pdf_cache_roundtrip(tmp_path: Path) -> None:
     assert api_calls["apply"] == 2  # 两个片段各申请一次
     assert api_calls["download"] == 2
     for f in fragment_files:
-        assert f.exists() and f.read_bytes() == _make_zip_bytes()
+        assert f.exists() and f.read_bytes() == downloaded_zip
 
     # 每个片段的 part_start 必须先于对应 part_complete（进度条可见性）
     starts = [i for p, i in events if p == "part_start"]
@@ -195,7 +196,7 @@ def test_no_cache_disables_writes(tmp_path: Path) -> None:
         ),
         patch(f"{_ORCH}.upload_file_to_url", return_value=True),
         patch(f"{_ORCH}.poll_batch_result", return_value={"full_zip_url": "x"}),
-        patch(f"{_ORCH}.download_zip", return_value=b"zip"),
+        patch(f"{_ORCH}.download_zip", return_value=_make_zip_bytes()),
         patch(f"{_ORCH}.build_markdown_from_zip", return_value="# part"),
         patch(f"{_ORCH}.merge_markdown_parts", return_value="# merged"),
     ):
@@ -227,7 +228,7 @@ def test_source_marker_written(tmp_path: Path) -> None:
         ),
         patch(f"{_ORCH}.upload_file_to_url", return_value=True),
         patch(f"{_ORCH}.poll_batch_result", return_value={"full_zip_url": "x"}),
-        patch(f"{_ORCH}.download_zip", return_value=b"zip"),
+        patch(f"{_ORCH}.download_zip", return_value=_make_zip_bytes()),
         patch(f"{_ORCH}.build_markdown_from_zip", return_value="# part"),
         patch(f"{_ORCH}.merge_markdown_parts", return_value="# merged"),
     ):
@@ -296,7 +297,7 @@ def test_fragment_failure_raises_with_count(tmp_path: Path) -> None:
         ),
         patch(f"{_ORCH}.upload_file_to_url", return_value=True),
         patch(f"{_ORCH}.poll_batch_result", side_effect=flaky_poll),
-        patch(f"{_ORCH}.download_zip", return_value=b"zip"),
+        patch(f"{_ORCH}.download_zip", return_value=_make_zip_bytes()),
         patch(f"{_ORCH}.build_markdown_from_zip", return_value="# part"),
     ):
         with pytest.raises(ParseError, match="1/2 个片段解析失败"):
@@ -388,3 +389,149 @@ def test_clean_output_dir_removed(tmp_path: Path) -> None:
     import mineru_parser.core.orchestrator as orch
 
     assert not hasattr(orch, "_clean_output_dir")
+
+
+# ==================== 健壮性 / 契约回归 ====================
+
+
+def test_corrupt_download_zip_raises_parse_error(tmp_path: Path) -> None:
+    """下载内容不是有效 zip：抛 ParseError（而不是裸 BadZipFile）。"""
+    from mineru_parser.core.orchestrator import orchestrate_parse
+    from mineru_parser.errors import ParseError
+
+    pdf_path = tmp_path / "doc.pdf"
+    _make_pdf(pdf_path, 2)
+    params, ctx = _build_params_and_ctx(pdf_path, tmp_path / "cache", tmp_path / "out")
+
+    with (
+        patch(
+            f"{_ORCH}.apply_upload_urls",
+            return_value={"batch_id": "b", "file_urls": ["u"], "upload_headers": []},
+        ),
+        patch(f"{_ORCH}.upload_file_to_url", return_value=True),
+        patch(f"{_ORCH}.poll_batch_result", return_value={"full_zip_url": "x"}),
+        patch(f"{_ORCH}.download_zip", return_value=b"not a zip"),
+    ):
+        with pytest.raises(ParseError, match="不是有效 zip"):
+            orchestrate_parse(params, ctx)
+
+
+def test_build_failure_does_not_write_cache(tmp_path: Path) -> None:
+    """Markdown 构建失败时不写缓存：坏结果不能被永久复用。"""
+    from mineru_parser.core.orchestrator import orchestrate_parse
+    from mineru_parser.errors import ParseError
+
+    pdf_path = tmp_path / "doc.pdf"
+    _make_pdf(pdf_path, 2)
+    cache_dir = tmp_path / "cache"
+    params, ctx = _build_params_and_ctx(pdf_path, cache_dir, tmp_path / "out")
+
+    with (
+        patch(
+            f"{_ORCH}.apply_upload_urls",
+            return_value={"batch_id": "b", "file_urls": ["u"], "upload_headers": []},
+        ),
+        patch(f"{_ORCH}.upload_file_to_url", return_value=True),
+        patch(f"{_ORCH}.poll_batch_result", return_value={"full_zip_url": "x"}),
+        patch(f"{_ORCH}.download_zip", return_value=_make_zip_bytes()),
+        patch(f"{_ORCH}.build_markdown_from_zip", return_value=None),
+    ):
+        with pytest.raises(ParseError, match="未找到有效 Markdown"):
+            orchestrate_parse(params, ctx)
+
+    assert list(cache_dir.rglob("*.zip")) == []
+
+
+@pytest.mark.parametrize(("param_target", "expected_parts"), [(0, 2), (None, 3)])
+def test_target_chunk_pages_override(
+    tmp_path: Path, param_target: int | None, expected_parts: int
+) -> None:
+    """ParseParams.target_chunk_pages=0 必须能覆盖 config 的非零值（显式关闭）。"""
+    from mineru_parser.core.orchestrator import orchestrate_parse
+    from mineru_parser.models.config import SplitConfig
+
+    pdf_path = tmp_path / "big.pdf"
+    _make_pdf(pdf_path, 60)
+    cfg = RootConfig(
+        api=ApiConfig(token="t"),
+        cache=CacheConfig(dir=tmp_path / "cache"),
+        split=SplitConfig(target_chunk_pages=20),
+    )
+    params = ParseParams(
+        pdf_path=pdf_path,
+        token="t",
+        output_dir=tmp_path / "out",
+        config=cfg,
+        target_chunk_pages=param_target,
+    )
+    ctx = RunContext(
+        config=cfg,
+        rate_limiter=threading.Semaphore(5),
+        log_path=tmp_path / "run.log",
+        run_started_at=datetime(2026, 7, 2),
+    )
+    calls = {"apply": 0}
+
+    def fake_apply(*a, **kw):
+        calls["apply"] += 1
+        return {"batch_id": "b", "file_urls": ["u"], "upload_headers": []}
+
+    with (
+        patch(f"{_ORCH}.apply_upload_urls", side_effect=fake_apply),
+        patch(f"{_ORCH}.upload_file_to_url", return_value=True),
+        patch(f"{_ORCH}.poll_batch_result", return_value={"full_zip_url": "x"}),
+        patch(f"{_ORCH}.download_zip", return_value=_make_zip_bytes()),
+        patch(f"{_ORCH}.build_markdown_from_zip", return_value="# part"),
+        patch(f"{_ORCH}.merge_markdown_parts", return_value="# merged"),
+    ):
+        assert orchestrate_parse(params, ctx) == "# merged"
+
+    # 60 页 / page_limit=50 -> 2 片；param_target=None 时用 config 的 20 -> 3 片
+    assert calls["apply"] == expected_parts
+
+
+def test_worker_closes_own_session_per_part(tmp_path: Path) -> None:
+    """片段 worker 只关闭自己的线程 session（每个片段一次），不再跨线程批量关闭。"""
+    from mineru_parser.core.orchestrator import orchestrate_parse
+
+    pdf_path = tmp_path / "big.pdf"
+    _make_pdf(pdf_path, 60)
+    params, ctx = _build_params_and_ctx(pdf_path, tmp_path / "cache", tmp_path / "out")
+
+    with (
+        patch(
+            f"{_ORCH}.apply_upload_urls",
+            return_value={"batch_id": "b", "file_urls": ["u"], "upload_headers": []},
+        ),
+        patch(f"{_ORCH}.upload_file_to_url", return_value=True),
+        patch(f"{_ORCH}.poll_batch_result", return_value={"full_zip_url": "x"}),
+        patch(f"{_ORCH}.download_zip", return_value=_make_zip_bytes()),
+        patch(f"{_ORCH}.build_markdown_from_zip", return_value="# part"),
+        patch(f"{_ORCH}.merge_markdown_parts", return_value="# merged"),
+        patch(f"{_ORCH}.close_session") as mock_close,
+    ):
+        orchestrate_parse(params, ctx)
+
+    assert mock_close.call_count == 2  # 两个片段各关闭一次自己的 session
+
+
+def test_publish_outputs_cleans_stale_produced_images(tmp_path: Path) -> None:
+    """发布时清理上一轮遗留的 image_XX.png，用户自有文件保留。"""
+    from mineru_parser.core.orchestrator import _publish_outputs
+
+    produced = tmp_path / "produced"
+    (produced / "images").mkdir(parents=True)
+    (produced / "images" / "image_01.png").write_bytes(b"new")
+    (produced / "doc.md").write_text("md", encoding="utf-8")
+
+    target = tmp_path / "target"
+    (target / "images").mkdir(parents=True)
+    (target / "images" / "image_01.png").write_bytes(b"old")
+    (target / "images" / "image_02.png").write_bytes(b"stale")
+    (target / "images" / "user.png").write_bytes(b"user")
+
+    _publish_outputs(produced, target)
+
+    assert (target / "images" / "image_01.png").read_bytes() == b"new"
+    assert not (target / "images" / "image_02.png").exists()
+    assert (target / "images" / "user.png").read_bytes() == b"user"

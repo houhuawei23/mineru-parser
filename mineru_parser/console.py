@@ -40,8 +40,6 @@ _THEME = Theme(
 
 # 主控制台：命令层渲染面板/表格/进度
 console = Console(theme=_THEME, highlight=False)
-# 静默控制台：-q 模式下不输出
-quiet_console = Console(quiet=True)
 
 
 # ==================== 渲染助手 ====================

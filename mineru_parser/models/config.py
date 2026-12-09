@@ -36,21 +36,17 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
 
 
 def _find_default_config() -> Path:
-    """查找 default_config.yml：包内嵌优先，其次项目根，再次 cwd。"""
+    """定位包内 ``default_config.yml``（pyproject 强制作为 package-data 打包）。
+
+    用户级覆盖统一走 ``config.yml`` / ``-c``，不再从 cwd 猜测同名文件。
+    """
     pkg_dir = Path(__file__).resolve().parent.parent  # .../mineru_parser/
-    candidates = [
-        pkg_dir / "default_config.yml",
-        pkg_dir.parent / "default_config.yml",
-        Path.cwd() / "default_config.yml",
-    ]
-    for p in candidates:
-        if p.exists():
-            return p
+    default_path = pkg_dir / "default_config.yml"
+    if default_path.exists():
+        return default_path
     raise ConfigError(
-        f"未找到 default_config.yml。请确保 mineru_parser 包内或以下位置存在该文件：\n"
-        f"  - {pkg_dir / 'default_config.yml'}\n"
-        f"  - {Path.cwd() / 'default_config.yml'}\n"
-        f"或通过 -c/--config 指定完整的配置文件路径。"
+        f"未找到 default_config.yml（安装包可能损坏）: {default_path}\n"
+        "请重新安装 mineru-parser，或通过 -c/--config 指定完整配置。"
     )
 
 
@@ -118,7 +114,9 @@ class CacheConfig(BaseModel):
     model_config = _FORBID
 
     enabled: bool = True
-    dir: Path = Field(default=Path("~/.cache/mineru_parser"))
+    # validate_default：默认值也要展开 ~，否则直接构造 RootConfig() 时
+    # cache_dir 会带字面 ~，后续 mkdir 会创建名为 "~" 的目录。
+    dir: Path = Field(default=Path("~/.cache/mineru_parser"), validate_default=True)
     hash_chunk_size: int = 8192
 
     @field_validator("dir", mode="before")
@@ -147,10 +145,6 @@ class MarkdownConfig(BaseModel):
     inline_footnotes: bool = True
     # 依据 zip 内 layout.json + origin.pdf 修复服务端 layout bbox 切边的图形
     recrop_figures: bool = True
-
-
-# 旧名兼容
-MarkdownOptions = MarkdownConfig
 
 
 class OutputConfig(BaseModel):
@@ -210,7 +204,6 @@ class PdfDownloadConfig(BaseModel):
 class ConfigMeta(BaseModel):
     model_config = _FORBID
 
-    default_filename: str = "default_config.yml"
     env_token_var: str = "MINERU_TOKEN"
 
 
@@ -357,57 +350,68 @@ class RootConfig(BaseModel):
     def pdf_download_timeout(self) -> int:
         return self.pdf_download.timeout
 
-    def get(self, path: str, default: Any = None) -> Any:
-        """按点分路径获取任意配置项（基于序列化字典，``Path`` 会以字符串返回）。"""
-        obj: Any = self.model_dump()
-        for k in path.split("."):
-            if not isinstance(obj, dict) or k not in obj:
-                return default
-            obj = obj[k]
-        return obj
 
-
-def load_config(config_path: Path | None = None) -> RootConfig:
-    """加载配置：包内默认 → 当前目录 ``config.yml`` → 环境变量 → ``-c`` 指定文件 → Pydantic 校验。"""
-    default_path = _find_default_config()
+def _read_yaml_dict(path: Path, *, label: str) -> dict[str, Any]:
+    """读取 YAML 文件并要求根节点为字典，失败统一转 ConfigError。"""
     try:
-        data: dict[str, Any] = yaml.safe_load(default_path.read_text(encoding="utf-8"))
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as e:
-        raise ConfigError(
-            f"default_config.yml 解析失败: {e}\n请检查 YAML 语法是否正确。"
-        ) from e
+        raise ConfigError(f"{label} 解析失败 {path}: {e}") from e
     except OSError as e:
-        raise ConfigError(f"读取 default_config.yml 失败: {e}") from e
-
+        raise ConfigError(f"读取 {label} 失败 {path}: {e}") from e
+    if data is None:
+        return {}
     if not isinstance(data, dict):
-        raise ConfigError("default_config.yml 格式错误：根节点必须为字典。")
+        raise ConfigError(f"{label} 格式错误（根节点必须为字典）: {path}")
+    return data
+
+
+def load_config(config_path: Path | list[Path] | None = None) -> RootConfig:
+    """加载配置：包内默认 → 当前目录 ``config.yml`` → 环境变量 → ``-c`` 文件（可多层）→ Pydantic 校验。
+
+    :param config_path: 单个或多个 ``-c`` 配置文件；多个时按顺序后者覆盖前者
+        （主命令 ``-c`` 在前、子命令 ``-c`` 在后即自然叠加）。
+    """
+    if config_path is None:
+        cli_paths: list[Path] = []
+    elif isinstance(config_path, Path):
+        cli_paths = [config_path]
+    else:
+        cli_paths = list(config_path)
+
+    data = _read_yaml_dict(_find_default_config(), label="default_config.yml")
 
     # 工作目录下的 config.yml（用户项目级配置）
     cwd_user = Path.cwd() / LOCAL_USER_CONFIG_NAME
     if cwd_user.exists():
-        try:
-            cwd_data = yaml.safe_load(cwd_user.read_text(encoding="utf-8"))
-            if isinstance(cwd_data, dict):
-                data = _deep_merge(data, cwd_data)
-        except (yaml.YAMLError, OSError) as e:
-            raise ConfigError(f"用户配置文件解析失败 {cwd_user}: {e}") from e
+        data = _deep_merge(data, _read_yaml_dict(cwd_user, label="用户配置文件"))
 
-    # 环境变量覆盖 token（高于工作目录 config.yml）
-    env_var = (data.get("config") or {}).get("env_token_var", "MINERU_TOKEN")
+    # 先解析全部 -c 文件（它们的 config.env_token_var 也应生效），但 token 的
+    # 注入顺序仍保持「env 低于 -c」：先注 env，再合并 -c。
+    cli_layers = [
+        _read_yaml_dict(p, label="用户配置文件") if p.exists() else None
+        for p in cli_paths
+    ]
+    for p, layer in zip(cli_paths, cli_layers, strict=True):
+        if layer is None:
+            raise ConfigError(f"配置文件不存在: {p.resolve()}")
+
+    env_var = "MINERU_TOKEN"
+    for layer in [data, *(layer for layer in cli_layers if layer is not None)]:
+        meta = layer.get("config")
+        if isinstance(meta, dict) and meta.get("env_token_var"):
+            env_var = str(meta["env_token_var"])
     env_tok = os.environ.get(env_var, "").strip()
     if env_tok:
-        data.setdefault("api", {})["token"] = env_tok
+        api = data.setdefault("api", {})
+        if not isinstance(api, dict):
+            raise ConfigError("配置格式错误：api 必须是字典（mapping）")
+        api["token"] = env_tok
 
-    # 命令行 -c 指定的文件（最高优先级，覆盖上述各层）
-    if config_path is not None:
-        if not config_path.exists():
-            raise ConfigError(f"配置文件不存在: {config_path.resolve()}")
-        try:
-            cli_data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-            if isinstance(cli_data, dict):
-                data = _deep_merge(data, cli_data)
-        except (yaml.YAMLError, OSError) as e:
-            raise ConfigError(f"用户配置文件解析失败 {config_path}: {e}") from e
+    # 命令行 -c 指定的文件（最高优先级，按出现顺序覆盖上述各层）
+    for layer in cli_layers:
+        if layer is not None:
+            data = _deep_merge(data, layer)
 
     try:
         return RootConfig.model_validate(data)

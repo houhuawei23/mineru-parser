@@ -23,10 +23,13 @@ _POLL_BACKOFF_CAP_S = 60
 
 
 def _transient_backoff(poll_interval: int | float, failures: int) -> float:
-    """轮询瞬态错误后的等待时长：``poll_interval`` 起步的指数退避，封顶 60s。"""
-    return min(
-        float(poll_interval) * (2 ** min(max(failures, 1) - 1, 6)), _POLL_BACKOFF_CAP_S
-    )
+    """轮询瞬态错误后的等待时长：``poll_interval`` 起步的指数退避，封顶 60s。
+
+    封顶不低于正常轮询间隔：``poll_interval`` 配置得比上限还大时，
+    退避不应反而比正常轮询更频繁。
+    """
+    cap = max(_POLL_BACKOFF_CAP_S, float(poll_interval))
+    return min(float(poll_interval) * (2 ** min(max(failures, 1) - 1, 6)), cap)
 
 
 def get_headers(token: str) -> dict[str, str]:
@@ -60,19 +63,39 @@ def apply_upload_urls(
         if resp.status_code != 200:
             logger.error(f"申请上传链接失败: HTTP {resp.status_code}")
             return None
-        body = resp.json()
+        try:
+            body = resp.json()
+        except ValueError as e:
+            logger.error(f"申请上传链接响应非 JSON: {e}")
+            return None
+        if not isinstance(body, dict):
+            logger.error("申请上传链接响应格式异常（非对象）")
+            return None
         if body.get("code") != 0:
             logger.error(
                 f"申请上传链接失败: code={body.get('code')}, msg={body.get('msg')}"
             )
             return None
-        data_obj = body.get("data", {})
+        data_obj = body.get("data")
+        if not isinstance(data_obj, dict):
+            logger.error("响应中缺少 data 对象")
+            return None
         file_urls = data_obj.get("file_urls") or data_obj.get("files")
         batch_id = data_obj.get("batch_id")
-        if not batch_id or not file_urls:
-            logger.error("响应中缺少 batch_id 或 file_urls")
+        if (
+            not batch_id
+            or not isinstance(file_urls, list)
+            or not file_urls
+            or not all(isinstance(u, str) for u in file_urls)
+        ):
+            logger.error("响应中缺少 batch_id 或合法的 file_urls")
             return None
-        upload_headers = data_obj.get("headers") or []
+        raw_headers = data_obj.get("headers")
+        upload_headers = (
+            [h for h in raw_headers if isinstance(h, dict)]
+            if isinstance(raw_headers, list)
+            else []
+        )
         return {
             "batch_id": batch_id,
             "file_urls": file_urls,
@@ -138,6 +161,12 @@ def poll_batch_result(
     url = f"{base_url}/extract-results/batch/{batch_id}"
     _session = session or get_session()
     start = time.time()
+    deadline = start + max_wait
+
+    def _pause(seconds: float) -> None:
+        """等待，但不越过 max_wait 截止时间（避免退避/长间隔显著突破超时）。"""
+        time.sleep(max(0.0, min(seconds, deadline - time.time())))
+
     last_state = ""
     transient_failures = 0
     last_err_code = None
@@ -148,7 +177,7 @@ def poll_batch_result(
         except requests.RequestException as e:
             transient_failures += 1
             logger.warning(f"轮询异常: {e}")
-            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            _pause(_transient_backoff(poll_interval, transient_failures))
             continue
         if resp.status_code in (401, 403):
             logger.error(f"鉴权失败: HTTP {resp.status_code}")
@@ -157,14 +186,19 @@ def poll_batch_result(
             )
         if resp.status_code != 200:
             transient_failures += 1
-            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            _pause(_transient_backoff(poll_interval, transient_failures))
             continue
         try:
             body = resp.json()
         except ValueError as e:
             transient_failures += 1
             logger.warning(f"轮询响应非 JSON: {e}")
-            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            _pause(_transient_backoff(poll_interval, transient_failures))
+            continue
+        if not isinstance(body, dict):
+            transient_failures += 1
+            logger.warning("轮询响应格式异常（非对象）")
+            _pause(_transient_backoff(poll_interval, transient_failures))
             continue
         if body.get("code") != 0:
             code = body.get("code")
@@ -182,15 +216,23 @@ def poll_batch_result(
                     f"（连续 {same_code_count} 次）"
                 )
             transient_failures += 1
-            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            _pause(_transient_backoff(poll_interval, transient_failures))
             continue
-        results = body.get("data", {}).get("extract_result", [])
-        if not results:
+        data_obj = body.get("data")
+        extract = data_obj.get("extract_result") if isinstance(data_obj, dict) else None
+        if not isinstance(extract, list) or not extract:
             transient_failures += 1
-            time.sleep(_transient_backoff(poll_interval, transient_failures))
+            _pause(_transient_backoff(poll_interval, transient_failures))
+            continue
+        first = extract[0]
+        if not isinstance(first, dict):
+            transient_failures += 1
+            logger.warning("轮询响应 extract_result 条目格式异常")
+            _pause(_transient_backoff(poll_interval, transient_failures))
             continue
         transient_failures = 0  # 健康响应：重置退避
-        first = results[0]
+        last_err_code = None  # 也重置「同一错误码连续计数」
+        same_code_count = 0
         state = first.get("state", "")
         last_state = state
         if state == "done":
@@ -213,7 +255,7 @@ def poll_batch_result(
             logger.debug(f"状态: {state}, {extracted or '?'}/{total or '?'}")
         if progress_callback is not None:
             progress_callback("poll", poll_info)
-        time.sleep(poll_interval)
+        _pause(poll_interval)
     logger.error("轮询超时")
     raise ParseError(f"解析超时（等待 {max_wait}s，最后状态: {last_state or '未知'}）")
 
@@ -240,16 +282,18 @@ def download_zip(
         {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
     ]
     last_error: Exception | None = None
+    last_status: int | None = None
+    attempts = max(1, max_retries)  # 配置 0 次重试也应至少尝试一次
 
-    for attempt in range(max_retries):
+    for attempt in range(attempts):
         if attempt > 0:
-            # 指数退避 + 随机抖动，避免惊群
-            wait = min(retry_wait_cap, 2**attempt) + random.uniform(0, 1)
-            logger.info(f"下载重试 {attempt + 1}/{max_retries}，{wait:.1f}s 后重试...")
+            # 指数退避 + 随机抖动（抖动计入上限，等待不超过 cap），避免惊群
+            wait = min(retry_wait_cap, 2**attempt + random.uniform(0, 1))
+            logger.info(f"下载重试 {attempt + 1}/{attempts}，{wait:.1f}s 后重试...")
             time.sleep(wait)
 
         # 不安全降级仅允许在最终一次尝试生效
-        final_attempt = attempt == max_retries - 1
+        final_attempt = attempt == attempts - 1
         verify_options = (
             [True, False] if (allow_insecure_fallback and final_attempt) else [True]
         )
@@ -260,6 +304,13 @@ def download_zip(
                     resp = _session.get(
                         zip_url, headers=headers, timeout=timeout, verify=verify_ssl
                     )
+                    last_status = resp.status_code
+                    if resp.status_code in (401, 403):
+                        logger.error(
+                            f"下载结果鉴权失败: HTTP {resp.status_code}"
+                            "（签名链接可能已过期），不再重试"
+                        )
+                        return None
                     if resp.status_code == 200:
                         if not verify_ssl:
                             logger.warning(
@@ -270,5 +321,11 @@ def download_zip(
                     # 覆盖 SSLError/ConnectionError/ReadTimeout/RetryError 等，
                     # 维持「失败返回 None」的契约，不让网络异常裸抛
                     last_error = e
-    logger.error(f"下载 zip 失败（已重试 {max_retries} 次）: {last_error}")
+    if last_error is not None:
+        detail = str(last_error)
+    elif last_status is not None:
+        detail = f"HTTP {last_status}"
+    else:
+        detail = "未知原因"
+    logger.error(f"下载 zip 失败（已尝试 {attempts} 次）: {detail}")
     return None

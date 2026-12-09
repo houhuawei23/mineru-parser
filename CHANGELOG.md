@@ -4,10 +4,71 @@
 
 ### Fixed
 
-- **`validate_pdf` 拦截截断 PDF**：新版 pymupdf 会静默「修复」截断文件并报告
-  页数 ≥ 1，导致「打开 + 页数」检查对截断文件失效。新增尾部 1024 字节
-  `%%EOF` 检查（完整 PDF 必有），截断文件在预检阶段即报
-  「不是有效的 PDF 文件（结尾缺少 %%EOF，可能被截断）」。
+- **`validate_pdf` 拦截截断 PDF**：新版 pymupdf 会静默「修复」截断文件并报告页数 ≥ 1，
+  导致「打开 + 页数」检查对截断文件失效。新增尾部 1024 字节 `%%EOF` 检查（完整 PDF 必有），
+  截断文件在预检阶段即报「不是有效的 PDF 文件（结尾缺少 %%EOF，可能被截断）」。
+- **并发收尾不再跨线程关闭 HTTP session**：`close_all_sessions(exclude_current=True)` 会关闭
+  其他并发文件线程仍在使用的 session；改为每个 worker 在 `finally` 中只 `close_session()`
+  （进程级 `close_all_sessions` 仅留给 `atexit`）。
+- **轮询计数与超时**：同一业务错误码的连续计数在健康响应后重置（非连续错误不再误判快失败）；
+  `poll_interval > 60` 时退避封顶不低于轮询间隔；等待不越过 `max_wait` 截止时间。
+- **下载重试**：`download.max_retries=0` 仍至少尝试一次；401/403 立即失败；失败日志包含最后
+  HTTP 状态而非 `None`。
+- **`parse --dry-run` 真正生效**：只预览参数与页数/大小，不创建输出目录、不调用 API；
+  `parse` / `batch` 的 dry-run 均不再要求 token。
+- **Token 脱敏补全**：`-t<值>` / `-t=<值>` 连写形式也掩码；loguru `diagnose` 永远关闭，
+  debug 模式不再把异常帧局部变量（含 token）打到终端。
+- **状态库**：锁冲突（database is locked）不再被误判为损坏并隔离重建；`try_start_job` 改为
+  `BEGIN IMMEDIATE` 事务，跨进程也不会双重认领；`-f` 可覆盖新鲜的 RUNNING；
+  `get_summary` 容忍未知状态。
+- **`--pages` 临时 PDF** 在后续步骤（`get_pdf_info` / 进度回调）异常时也会清理。
+- **损坏的下载结果**：非 zip 内容在解包前被拦截并抛 `ParseError`（不再裸抛 `BadZipFile`）；
+  Markdown 构建失败不再写入缓存（坏结果不会被永久复用）。
+- **图片处理**：先转换到 staging 目录再原子搬入，失败不会先删掉上一轮可用图片；
+  只清理本工具产出的 `image_XX.png`。
+- **`target_chunk_pages=0`** 可显式覆盖配置中的非零值（关闭自适应分片）。
+- **未切分路径也受 `api_rate_limit` 约束**：此前 batch 并发时该路径完全绕过限流。
+- **畸形外部数据不再崩溃**：`layout.json` 根节点/页条目类型错误、非对象的 content_list
+  条目、非数字 `colspan/rowspan`、非字符串 caption/content、非 int `page_idx/level` 等
+  一律降级或跳过。
+- **原子落盘**：PDF 切分片段、下载的 PDF、缓存 zip、输出 md、图片、zip 副本统一走
+  `engines/fs.py`；中途失败不留下半个文件。
+- **递归批量同名 PDF 互相覆盖**：递归输入现在镜像相对目录（`<out>/<子目录>/<stem>/`），
+  并对任何仍映射到同一输出目录的文件明确报错，而不是静默覆盖。
+- **路径穿越**：`figure_recrop` 的 `image_path` 现在被限制在解压目录内（拒绝绝对路径与 `..`），
+  不会覆写任意可写文件。
+- **预检不再误杀**：截断检测改为 `startxref` + `%%EOF` + 偏移范围校验（64KB 窗口），
+  合法 PDF 带尾随数据时仍可通过。
+- **API 响应形状校验**：非对象 JSON、`data=null`、非法 `file_urls`、畸形 `extract_result`
+  不再裸抛 `AttributeError/KeyError`；轮询中的畸形响应按瞬态错误退避重试。
+- **content_list 类型漂移**：`text_level` 非数字、v2 列表项 `content=null` 等不再 TypeError。
+- **`-c` 文件根节点非字典**：明确报 `ConfigError`，不再静默使用默认配置。
+- **临时解压目录**：每次运行使用唯一目录，绝不再删除输出目录中用户预存的 `_temp_extract/`。
+- **合并完整性**：片段缺 md 时抛错，不再静默产出缺内容的合并文档；发布顺序为
+  「images 先、md 最后」，并清理本轮未产出的旧 `image_XX.png`。
+- **图片引用正则**：路径含成对括号（`fig(1).jpg`）不再被截断。
+- **孤立代理项**：`sanitize_text` 移除 `\ud800-\udfff`，避免最后写盘 `UnicodeEncodeError`。
+- **`-o` 指向普通文件**：`parse` / `batch` 给出可读错误而非 `NotADirectoryError` /
+  `FileExistsError` 裸 traceback。
+- **`batch -i` 路径不存在**：退出码 1，不再当作「没有 PDF」成功。
+- **下载临时文件**：`.part` 使用唯一文件名，并发下载同一 URL 互不破坏。
+- **同日同秒的运行日志**：文件名自动加序号，不再共用同一日志文件。
+- **`cache.dir` 默认值**：直接构造配置时也展开 `~`（不再可能创建字面 `~` 目录）。
+
+### Changed
+
+- **版本号单一事实源**：`mineru_parser/_version.py`，`pyproject.toml` 动态读取。
+- **切分计划单一事实源**：`plan_chunk_ranges` 同时供实际切分与缓存键映射，二者不可能错位。
+- 新增 `engines/fs.py`（原子写入）与 `engines/archives.py`（zip 完整性校验），消除多处重复实现。
+- 分层规范澄清：`engines/` 允许 loguru 日志，仍禁止 CLI/Rich/人机输出；新增
+  `test/test_architecture.py` 用 AST 自动守护分层与无环依赖、版本号单一来源。
+- 移除未使用的 `config.default_filename`、`MarkdownOptions` 别名、`RootConfig.get`、
+  `quiet_console`。**注意**：用户 `config.yml` 若显式写了 `config.default_filename`，
+  因 `extra="forbid"` 会校验失败，删除该项即可。
+- `.githooks/pre-commit` 纳入版本管理（`.gitignore` 放行），并增加 `ruff check`。
+- README 精简：版本历史统一见本文件；配置示例与默认值同步。
+- 测试：补 `test_fs.py`、`test_utils.py` 及并发/session、状态库原子认领、畸形输入、
+  dry-run、token 脱敏、损坏 zip 契约等回归用例。
 
 ### Added
 

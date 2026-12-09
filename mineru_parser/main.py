@@ -90,6 +90,7 @@ def main_callback(
         rate_limiter=threading.Semaphore(cfg.api_rate_limit),
         log_path=log_path,
         run_started_at=started,
+        cli_config_path=config_path,
         force=force,
         no_cache=no_cache,
         no_merge_paragraphs=no_merge_paragraphs,

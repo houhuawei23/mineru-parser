@@ -784,3 +784,112 @@ def test_content_list_v2_titles_and_paragraphs_intact() -> None:
         assert "段落正文" in md
     finally:
         Path(f.name).unlink()
+
+
+# ==================== 外部数据健壮性（畸形输入不崩溃） ====================
+
+
+def test_content_list_skips_non_dict_items(tmp_path: Path) -> None:
+    """列表里混入非对象条目：跳过而不是 AttributeError。"""
+    p = tmp_path / "cl.json"
+    p.write_text(
+        json.dumps([1, "x", None, {"type": "text", "text": "ok", "page_idx": 0}]),
+        encoding="utf-8",
+    )
+    assert "ok" in content_list_json_to_markdown(p)
+
+
+def test_content_list_coerces_non_int_page_idx(tmp_path: Path) -> None:
+    """page_idx 为字符串时安全转 int，而不是排序/比较时 TypeError。"""
+    p = tmp_path / "cl.json"
+    p.write_text(
+        json.dumps(
+            [
+                {"type": "text", "text": "a", "page_idx": "1"},
+                {"type": "text", "text": "b", "page_idx": "bad"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    md = content_list_json_to_markdown(p)
+    assert "a" in md and "b" in md
+
+
+def test_v2_handles_malformed_items(tmp_path: Path) -> None:
+    """v2：非对象条目、非 int level、非字符串 content/caption 均不崩溃。"""
+    p = tmp_path / "content_list_v2.json"
+    p.write_text(
+        json.dumps(
+            [
+                [
+                    "bad",
+                    {"type": "title", "content": {"level": "2"}, "text": "T"},
+                    {
+                        "type": "image",
+                        "content": {
+                            "content": {"not": "str"},
+                            "image_caption": [{"content": {"y": 1}}, 5],
+                        },
+                    },
+                    {"type": "list", "content": {"list_items": 3}},
+                ]
+            ]
+        ),
+        encoding="utf-8",
+    )
+    md = content_list_v2_to_markdown(p)
+    assert isinstance(md, str)
+
+
+def test_html_table_invalid_span_attributes() -> None:
+    """colspan/rowspan 非数字：按 1 处理，不抛 ValueError。"""
+    out = convert_html_tables_to_markdown(
+        '<table><tr><td colspan="abc" rowspan="x">A</td><td>B</td></tr></table>'
+    )
+    assert "A" in out and "B" in out
+
+
+def test_find_content_list_json_ignores_v2_only(tmp_path: Path) -> None:
+    """只有 v2 文件时返回 None（v2 由调用方单独发现，不能当 v1 喂给解析器）。"""
+    (tmp_path / "x_content_list_v2.json").write_text("[]", encoding="utf-8")
+    assert find_content_list_json(tmp_path) is None
+
+
+def test_text_level_string_does_not_crash(tmp_path: Path) -> None:
+    """text_level 是字符串：按 int 处理而不是 TypeError。"""
+    p = tmp_path / "cl.json"
+    p.write_text(
+        json.dumps(
+            [{"type": "text", "text": "标题", "text_level": "2", "page_idx": 0}]
+        ),
+        encoding="utf-8",
+    )
+    assert "标题" in content_list_json_to_markdown(p)
+
+
+def test_v2_list_item_content_null_does_not_crash(tmp_path: Path) -> None:
+    """v2 列表项 content 为 null：不因 " ".join 抛 TypeError。"""
+    p = tmp_path / "content_list_v2.json"
+    p.write_text(
+        json.dumps(
+            [
+                [
+                    {
+                        "type": "list",
+                        "content": {
+                            "list_items": [
+                                {"item_content": [{"content": None}, {"content": "x"}]}
+                            ]
+                        },
+                    }
+                ]
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert isinstance(content_list_v2_to_markdown(p), str)
+
+
+def test_sanitize_text_removes_lone_surrogates() -> None:
+    """孤立代理项必须被移除，否则最终 UTF-8 写盘会 UnicodeEncodeError。"""
+    assert sanitize_text("before \ud800 after") == "before  after"

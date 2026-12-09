@@ -114,3 +114,25 @@ def test_configure_logging_scrubs_token_in_run_start(
     content = log_path.read_text(encoding="utf-8")
     assert secret not in content
     assert "=== RUN START === command: mineru-parse parse -t *** paper.pdf" in content
+
+
+def test_scrubs_attached_token_forms() -> None:
+    """-tVALUE / -t=VALUE / --token=VALUE 连写形式同样脱敏。"""
+    from mineru_parser.logging_setup import scrub_sensitive_args
+
+    secret = "sk-" + "x" * 20
+    for arg in (f"-t{secret}", f"-t={secret}", f"--token={secret}", f"K={secret}"):
+        if arg.startswith("K="):
+            arg = f"MINERU_TOKEN={secret}"
+        out = " ".join(scrub_sensitive_args(["mineru-parse", "parse", arg, "a.pdf"]))
+        assert secret not in out, f"{arg} 未脱敏: {out}"
+
+
+def test_run_log_path_unique_within_same_second(tmp_path: Path) -> None:
+    """同一秒内两次运行不共用日志文件。"""
+    from mineru_parser.logging_setup import build_run_log_path
+
+    first, _ = build_run_log_path(tmp_path)
+    first.touch()
+    second, _ = build_run_log_path(tmp_path)
+    assert first != second

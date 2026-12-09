@@ -1,7 +1,6 @@
 """Markdown 生成模块：从 JSON 或 zip 提取并生成 Markdown。"""
 
 import io
-import os
 import re
 import shutil
 import tempfile
@@ -11,6 +10,7 @@ from pathlib import Path
 from loguru import logger
 
 from mineru_parser.engines.figure_recrop import recrop_figures as _recrop_figures_in_dir
+from mineru_parser.engines.fs import atomic_write_text
 from mineru_parser.engines.image_processor import process_images
 from mineru_parser.engines.json_parser import (
     content_list_json_to_markdown,
@@ -27,22 +27,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     保证读侧看到的 md 要么不存在、要么是完整内容——批量 resume 的
     「输出 md 已存在即视为完成」检查因此安全（不会把截断的半篇当作完成品）。
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    atomic_write_text(path, text)
 
 
 def regenerate_markdown_from_json(
@@ -140,23 +125,6 @@ def remove_line_number_blocks(markdown: str) -> str:
     return "\n\n".join(kept)
 
 
-def extract_markdown_from_zip(z: zipfile.ZipFile) -> str | None:
-    """从已打开的 zip 中提取并合并 markdown 内容。"""
-    md_files = [
-        n for n in z.namelist() if n.endswith(".md") and not n.startswith("__MACOSX")
-    ]
-    if not md_files:
-        return None
-    md_files.sort()
-    parts: list[str] = []
-    for name in md_files:
-        try:
-            parts.append(z.read(name).decode("utf-8", errors="replace"))
-        except Exception as e:
-            logger.warning(f"读取 {name} 失败: {e}")
-    return "\n\n".join(parts) if parts else None
-
-
 def build_markdown_from_zip(
     zip_content: bytes,
     extract_dir: Path,
@@ -178,10 +146,20 @@ def build_markdown_from_zip(
     :param recrop_figures: 依据 zip 内 layout.json + origin.pdf 修复被切边图形
     :return: markdown 字符串，失败返回 None
     """
-    temp_extract_dir = extract_dir / "_temp_extract"
+    # 每次运行独占一个唯一子目录：绝不复用/删除固定的 "_temp_extract"
+    # （否则可能清掉用户在输出目录里的同名内容，也避免上次崩溃残留污染本次）。
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    temp_extract_dir = Path(
+        tempfile.mkdtemp(dir=extract_dir, prefix=".mineru_extract_")
+    )
     try:
-        with zipfile.ZipFile(io.BytesIO(zip_content), "r") as z:
-            z.extractall(temp_extract_dir)
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_content), "r") as z:
+                z.extractall(temp_extract_dir)
+        except (zipfile.BadZipFile, OSError) as e:
+            # 防御性兜底：正常路径已在下载后校验；直调本函数时也不让坏 zip 裸抛
+            logger.error(f"解压解析结果失败: {e}")
+            return None
 
         # 图形重裁剪：修复服务端 layout bbox 切边（仅处理贴边图形，其余不动）
         if recrop_figures:
@@ -303,6 +281,7 @@ def merge_markdown_parts(
     # 纯占位 alt（image_processor 的产物），不视作图注
     placeholder_alt_re = re.compile(r"image[_ ]?\d*", re.IGNORECASE)
     parts_md: list[str] = []
+    missing_parts: list[Path] = []
     total_img_idx = 0
     images_dir = output_dir / images_dir_name
     images_dir_created = False
@@ -310,7 +289,9 @@ def merge_markdown_parts(
     for part_dir in part_dirs:
         md_path = part_dir / part_md_name
         if not md_path.exists():
-            logger.warning(f"片段缺少 {part_md_name}: {part_dir}")
+            # 片段目录来自「解析成功」的结果：缺 md 属内部不一致，
+            # 不能静默合并出一个缺内容的文档当成功返回。
+            missing_parts.append(md_path)
             continue
 
         md = md_path.read_text(encoding="utf-8", errors="replace")
@@ -361,6 +342,11 @@ def merge_markdown_parts(
                 shutil.copy2(src, images_dir / new_name)
 
         parts_md.append(md)
+
+    if missing_parts:
+        raise FileNotFoundError(
+            f"片段缺少 {part_md_name}: " + ", ".join(str(p) for p in missing_parts)
+        )
 
     merged = "\n\n".join(parts_md)
     md_path = output_dir / output_md_name

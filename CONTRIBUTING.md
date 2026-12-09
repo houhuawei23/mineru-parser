@@ -6,6 +6,7 @@
 
 ```bash
 pip install -e ".[dev]"
+git config core.hooksPath .githooks   # 启用版本化的 pre-commit
 ```
 
 ## 提交流程
@@ -24,6 +25,7 @@ pip install -e ".[dev]"
 
 ```bash
 pytest -q
+ruff check .
 ```
 
 ## 安全要求
