@@ -152,6 +152,20 @@ mineru-parse batch -i ./pdfs -o ./outputs --concurrency 3 --target-chunk-pages 2
 mineru-parse from-json ./paper_parsed -o ./paper_full.md
 ```
 
+### 7) 导出可核实的 PDF 引文
+
+```bash
+mineru-parse parse ./source.pdf --citation-manifest -o ./citation-output
+mineru-parse parse ./source.pdf --citation-manifest --target-chunk-pages 0 \
+  --replay-zip ./full.zip -o ./citation-replay
+mineru-parse parse ./source.pdf --citation-manifest --target-chunk-pages 20 \
+  --replay-zip ./part1.zip --replay-zip ./part2.zip -o ./citation-replay-split
+```
+
+- `--citation-manifest` 输出 `paper.md`；识别出独立书目后，同时输出 `ref.md` 和 `citations.json`。引文组的每个成员都须有原 PDF 内链、唯一的书目目的地和唯一的最终正文位置。已识别书目且无可证实引文时，清单的 `mentions` 为空。终端回执和运行日志分别展示候选、已核实组数及弃判原因；候选数包含公式编号等表面相似文本，不代表论文的实际引文总数。
+- `--replay-zip` 接收**同版原 PDF**和已保存的 MinerU ZIP（例如缓存中的 `full.zip` 或分片 ZIP）。分片时按原解析顺序重复传入 ZIP，使用相同的 `--pages`、分片参数及配置；示例中第二个命令需要一个未分片 ZIP，第三个命令假定原解析恰有两片。此模式无需 API Token，不访问网络，也不读写缓存。ZIP 顺序和来源由调用者提供；引文仍须通过本地 PDF 坐标、文本及最终 Markdown 核验。
+- 无可独立分出的书目时保留完整 Markdown。扫描页、缺失文本坐标、未解析的目的地、跨行或范围型引文、非唯一对应会弃判；保留其显示文字。已有引文产物且本次无法绑定时，请改用空目录，以免误用旧清单。
+
 ## CLI 用法
 
 查看帮助：

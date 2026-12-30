@@ -286,6 +286,8 @@ class RichProgressReporter:
                 p.console.print(f"片段 {idx + 1}/{tot} 解析完成", style="muted")
             elif phase == "merge":
                 p.update(self._task_id, description="合并解析结果…")
+            elif phase == "citation_receipt":
+                p.console.print(f"PDF 引文核验：{info['summary']}", markup=False)
             elif phase == "complete":
                 self._close_locked()
                 elapsed = info.get("elapsed", 0.0)

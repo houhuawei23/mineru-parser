@@ -138,6 +138,7 @@ def build_markdown_from_zip(
     output_md_name: str = "full.md",
     images_dir_name: str = "images",
     recrop_figures: bool = True,
+    on_content_list=None,
 ) -> str | None:
     """
     从 zip 内容解压、提取 Markdown、复制图片。优先从 JSON 生成完整 Markdown。
@@ -169,6 +170,7 @@ def build_markdown_from_zip(
         content_list_json = find_content_list_json(temp_extract_dir)
         content_list_v2 = list(temp_extract_dir.rglob("content_list_v2.json"))
         markdown: str | None = None
+        used_content_list: tuple[Path, bool] | None = None
 
         if content_list_json:
             try:
@@ -181,6 +183,20 @@ def build_markdown_from_zip(
                     merge_paragraphs=merge_paragraphs,
                     inline_footnotes=inline_footnotes,
                 )
+                if (
+                    on_content_list is not None
+                    and markdown
+                    and len(
+                        [
+                            p
+                            for p in temp_extract_dir.rglob("*content_list.json")
+                            if p.name == "content_list.json"
+                            or p.name.endswith("_content_list.json")
+                        ]
+                    )
+                    == 1
+                ):
+                    used_content_list = (content_list_json, False)
             except Exception as e:
                 logger.warning(f"从 JSON 生成 Markdown 失败: {e}")
 
@@ -195,6 +211,8 @@ def build_markdown_from_zip(
                     merge_paragraphs=merge_paragraphs,
                     inline_footnotes=inline_footnotes,
                 )
+                if markdown and len(content_list_v2) == 1:
+                    used_content_list = (content_list_v2[0], True)
             except Exception as e:
                 logger.warning(f"从 content_list_v2 生成失败: {e}")
 
@@ -231,6 +249,8 @@ def build_markdown_from_zip(
         markdown = convert_html_tables_to_markdown(markdown)
 
         md_path = output_dir / output_md_name
+        if on_content_list is not None and used_content_list is not None:
+            on_content_list(*used_content_list)
         _atomic_write_text(md_path, markdown)
         logger.info(f"已保存 Markdown: {md_path}")
         return markdown

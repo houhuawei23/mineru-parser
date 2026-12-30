@@ -53,6 +53,8 @@ class ParseParams:
     merge_paragraphs: bool = True
     inline_footnotes: bool = False
     recrop_figures: bool = True
+    citation_manifest: bool = False
+    replay_zips: tuple[Path, ...] = ()
 
 
 @dataclass

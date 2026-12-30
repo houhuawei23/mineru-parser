@@ -68,6 +68,7 @@ orchestrate_parse(params, ctx) (core/orchestrator.py)
 - `core/batch.py:run_batch(tasks, ctx, batch_concurrency, on_complete)`：返回 `list[ParseResult]`，共享 `ctx.rate_limiter`。
 - `engines/pdf_splitter.py`：`split_pdf_by_limits()` / `split_pdf_adaptive()` / `parse_pages_spec()`（只返回 warnings，不在内部记日志）/ `extract_pages_to_pdf()`。
 - `engines/markdown.py`：`build_markdown_from_zip()` / `regenerate_markdown_from_json()` / `merge_markdown_parts()`。
+- PDF 引文导出由 `engines/citation_pdf.py` 从原件读取原生链接与 PDF 点坐标，`engines/citations.py` 将链接和书目绑定到最终正文。只用实际渲染所用的 v1/v2 `content_list` 的千分比文本框与分片 `source_map` 对齐；`layout.json` 的 PDF 点坐标不得当成千分比坐标。仅可发布整组唯一并可渲染的链接，禁用显示数字补齐。新清单最后落盘，消费者须校验正文与书目摘要。
 - `engines/figure_recrop.py:recrop_figures()`：修复 MinerU 服务端 layout-bbox 裁切导致的出血图。从结果 zip 内 `layout.json` + `*_origin.pdf` 检测触边内容，重渲染扩展区域（边界为相邻块，含嵌套 caption），再向内白边裁剪并留安全边距。`markdown.recrop_figures: false` 可关闭；未触及的图字节不变。
 
 ### 3.3 并发与速率限制
@@ -104,6 +105,7 @@ orchestrate_parse(params, ctx) (core/orchestrator.py)
 ### 3.6 其他流程
 
 - `--dry-run`：只预览文件数 / 总页数 / 总大小 / 模型 / 输出目录，不调用 API，用于核对批量配置与估算成本；`parse` / `batch` 均生效，不要求 token、不创建输出目录。
+- `--replay-zip`：显式提供与同版源 PDF 及切分计划相符的 ZIP。重放复用日常解析的构建、拼接和引文核验；遇到缺片或坏 ZIP 时失败，不回退网络。
 - 图片：只保留 Markdown 引用的图片，统一重命名 `image_XX.png`，存于 `{output_dir}/images/`；目录名由 `output.images_dir` 配置（v2.2.0 起所有路径生效，含单 PDF 构建路径），且必须是单一路径段。
 - 错误呈现：命令层错误经 `console.print_error(msg, quiet=...)` 输出到 **stderr**（普通模式 Rich 面板，`-q` 下单行纯文本但仍显示失败原因）；`commands/_shared.py:fail_run(msg, rc, elapsed)` 为统一失败退出助手（打印 → `log_run_result` → `typer.Exit(1)`），退出码保持二值 0/1。
 

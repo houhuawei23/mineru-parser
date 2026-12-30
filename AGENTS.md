@@ -10,7 +10,7 @@
 | `mineru_parser/main.py` + `commands/` | Typer app、全局回调、三个子命令（parse / batch / from-json） |
 | `mineru_parser/core/` | 业务编排（orchestrator / api_client / http / batch / result） |
 | `mineru_parser/models/` | Pydantic v2 配置与 DTO（`ParseParams` / `RunContext`） |
-| `mineru_parser/engines/` | 可复用纯逻辑（splitter / json_parser / markdown / image / cache / state / utils） |
+| `mineru_parser/engines/` | 可复用纯逻辑（含 `citation_pdf.py` 原件取证、`citations.py` 最终 Markdown 绑定） |
 | `mineru_parser/console.py` / `logging_setup.py` / `errors.py` | Rich 终端 UI / loguru 按次日志 / 异常体系 |
 | `mineru_parser/default_config.yml` | 打包默认配置（强制存在） |
 | `test/` | pytest 套件（按主题分文件，清单见 `CONVENTIONS.md` §四） |

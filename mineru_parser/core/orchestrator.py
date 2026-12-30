@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import time
@@ -33,7 +34,9 @@ from mineru_parser.engines.cache import (
     save_to_cache,
     write_source_marker,
 )
-from mineru_parser.engines.fs import atomic_write_bytes
+from mineru_parser.engines.citation_pdf import file_digest, read_source_pages
+from mineru_parser.engines.citations import CitationEvidence, bind_citations
+from mineru_parser.engines.fs import atomic_write_bytes, atomic_write_text
 from mineru_parser.engines.image_processor import PRODUCED_IMAGE_NAME_RE
 from mineru_parser.engines.markdown import build_markdown_from_zip, merge_markdown_parts
 from mineru_parser.engines.pdf_splitter import (
@@ -73,6 +76,8 @@ def parse_pdf_via_api(
     output_md_name: str | None = None,
     session: requests.Session | None = None,
     progress_callback=None,
+    on_content_list=None,
+    replay_zip: Path | None = None,
 ) -> str:
     """上传单个 PDF 到 MinerU API 解析、下载 zip、解压并生成 Markdown。
 
@@ -83,7 +88,6 @@ def parse_pdf_via_api(
     稳定计算，见 :func:`engines.cache.cache_zip_path`）。为 None 时（独立直调）以 ``pdf_path``
     为源、整篇 ``full`` 就地推导，仍走分组缓存布局。
     """
-    _session = session or get_session()
     base_url = base_url or config.base_url
     model_version = model_version or config.model_version
     poll_interval = poll_interval or config.poll_interval
@@ -107,6 +111,19 @@ def parse_pdf_via_api(
         output_md_name=md_name,
         images_dir_name=config.output_images_dir,
     )
+    if on_content_list is not None:
+        md_opts["on_content_list"] = on_content_list
+
+    if replay_zip is not None:
+        zip_content = replay_zip.read_bytes()
+        if not is_valid_zip(zip_content):
+            raise ParseError(f"离线重放 ZIP 无效: {replay_zip}")
+        markdown = build_markdown_from_zip(
+            zip_content, output_dir, output_dir, **md_opts
+        )
+        if markdown is None:
+            raise ParseError(f"离线重放 ZIP 中无有效 Markdown: {replay_zip}")
+        return markdown
 
     # 推导缓存文件路径：编排层传入则直接用；否则把 pdf_path 当作源、整篇处理。
     if cache_file is None and cache_enabled and use_cache:
@@ -138,6 +155,7 @@ def parse_pdf_via_api(
             return markdown
 
     # 申请上传链接
+    _session = session or get_session()
     if progress_callback is not None:
         progress_callback("upload", {})
     t0 = time.perf_counter()
@@ -234,7 +252,11 @@ def parse_pdf_via_api(
 
 
 def _publish_outputs(
-    produced_dir: Path, output_dir: Path, images_dir_name: str = "images"
+    produced_dir: Path,
+    output_dir: Path,
+    images_dir_name: str = "images",
+    *,
+    citation_bundle: bool = False,
 ) -> None:
     """将本轮产物（合并 md + images/）从本次运行的临时目录移动到最终输出目录。
 
@@ -247,7 +269,10 @@ def _publish_outputs(
     - 其余既有文件/目录一律不动。
     """
     # 目录在前、普通文件在后（md 最后落地）
-    items = sorted(produced_dir.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+    items = sorted(
+        produced_dir.iterdir(),
+        key=lambda p: (not p.is_dir(), p.name == "citations.json", p.name),
+    )
     for item in items:
         dest = output_dir / item.name
         try:
@@ -265,6 +290,8 @@ def _publish_outputs(
                                 f.unlink(missing_ok=True)
                 else:
                     shutil.move(str(item), str(dest))
+            elif citation_bundle:
+                atomic_write_bytes(dest, item.read_bytes())
             else:
                 shutil.move(str(item), str(dest))
         except OSError as e:
@@ -310,6 +337,20 @@ def orchestrate_parse(
     if pdf_error is not None:
         logger.error(pdf_error)
         raise ParseError(pdf_error)
+
+    evidence = None
+    if params.citation_manifest:
+        md_name = "paper.md"
+        try:
+            # Target locations can be on pages omitted by --pages. Only source
+            # mentions from converted pages can align to collected content blocks.
+            total_pages, _ = get_pdf_info(pdf_path)
+            evidence = CitationEvidence(
+                file_digest(pdf_path),
+                read_source_pages(pdf_path, list(range(total_pages))),
+            )
+        except (OSError, RuntimeError, ValueError) as e:
+            raise ParseError(f"读取原 PDF 引文证据失败: {e}") from e
 
     # 页码提取（--pages）
     working_pdf = pdf_path
@@ -358,7 +399,11 @@ def orchestrate_parse(
             else list(range(num_pages))
         )
         try:
-            source_hash = compute_source_hash(source_pdf, config)
+            source_hash = (
+                evidence.source_hash
+                if evidence is not None
+                else compute_source_hash(source_pdf, config)
+            )
         except FileNotFoundError as e:  # 源文件在校验后仍消失（极端竞态）→ 关闭缓存兜底
             logger.error(f"{e}，本次将跳过缓存")
             source_hash = ""
@@ -407,6 +452,8 @@ def orchestrate_parse(
                 rate_limiter=ctx.rate_limiter,
                 target_chunk_pages=target_chunk_pages,
                 progress_callback=progress_callback,
+                evidence=evidence,
+                replay_zips=params.replay_zips,
             )
         except ParseError:
             raise
@@ -451,12 +498,16 @@ def _orchestrate_body(
     rate_limiter,
     target_chunk_pages: int = 0,
     progress_callback=None,
+    evidence: CitationEvidence | None = None,
+    replay_zips: tuple[Path, ...] = (),
 ) -> str:
     needs_split = (
         (target_chunk_pages > 0 and num_pages > target_chunk_pages)
         or num_pages > page_limit
         or size_bytes > size_limit_bytes
     )
+    if evidence is not None:
+        evidence.selected = tuple(source_map)
 
     common_md = dict(
         include_header=include_header,
@@ -468,9 +519,76 @@ def _orchestrate_body(
         recrop_figures=recrop_figures,
     )
 
+    ranges = (
+        plan_chunk_ranges(
+            num_pages,
+            size_bytes,
+            page_limit,
+            size_limit_bytes,
+            target_chunk_pages,
+            force_split=True,
+        )
+        if needs_split
+        else [(0, num_pages)]
+    )
+    if replay_zips and len(replay_zips) != len(ranges):
+        raise ParseError(
+            f"离线重放需要 {len(ranges)} 个按分片顺序的 ZIP，实际提供 {len(replay_zips)} 个"
+        )
+
+    def part_options(index: int) -> dict:
+        options = {}
+        if evidence is not None:
+            start, end = ranges[index]
+            options["on_content_list"] = lambda path, v2: evidence.collect(
+                source_map[start:end], path, v2
+            )
+        if replay_zips:
+            options["replay_zip"] = replay_zips[index]
+        return options
+
+    def publish(directory: Path, markdown: str) -> str:
+        if evidence is not None:
+            if file_digest(source_pdf) != evidence.source_hash:
+                raise ParseError("解析期间原 PDF 已变更，无法发布引文清单")
+            markdown, bibliography, manifest, counts = bind_citations(
+                markdown, evidence
+            )
+            counts_text = "；".join(
+                f"{reason}={count}" for reason, count in sorted(counts.items())
+            )
+            logger.info(f"PDF 引文核验：{counts_text}")
+            if progress_callback is not None:
+                progress_callback("citation_receipt", {"summary": counts_text})
+            if manifest is None and any(
+                (output_dir / name).exists() for name in ("ref.md", "citations.json")
+            ):
+                raise ParseError(
+                    "本次无法绑定引文，输出目录已有 ref.md 或 citations.json；请使用新目录"
+                )
+            if manifest is not None:
+                atomic_write_text(directory / "ref.md", bibliography)
+                atomic_write_text(
+                    directory / "citations.json",
+                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                )
+            atomic_write_text(directory / md_name, markdown)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        _publish_outputs(
+            directory,
+            output_dir,
+            images_dir_name=config.output_images_dir,
+            citation_bundle=evidence is not None,
+        )
+        return markdown
+
     # 缓存身份稳定后的开关：源哈希缺失（极端竞态）或显式关闭时不落盘缓存。
     cache_active = bool(
-        cache_enabled and use_cache and source_hash and cache_dir is not None
+        not replay_zips
+        and cache_enabled
+        and use_cache
+        and source_hash
+        and cache_dir is not None
     )
     group_dir: Path | None = None
     if cache_active:
@@ -488,27 +606,36 @@ def _orchestrate_body(
         # 局部命名避开 ``token`` 后缀，以免 pre-commit 密钥扫描正则在
         # ``*_token = <12+ 字符>`` 上误报（describe_page_token 返回值较长）。
         page_tag = "full" if not has_pages else describe_page_token(source_map)
+
         # 未切分路径同样受 api_rate_limit 约束：否则 batch 并发时
         # 每个文件一个在途 API 调用，限流形同虚设。
-        with rate_limiter:
-            return parse_pdf_via_api(
-                working_pdf,
-                token,
-                output_dir,
-                config,
-                base_url=base_url,
-                model_version=model_version,
-                poll_interval=poll_interval,
-                max_wait=max_wait,
-                cache_enabled=cache_enabled,
-                cache_dir=cache_dir,
-                use_cache=use_cache,
-                cache_file=cache_file_for_token(page_tag),
-                save_zip_to_output=False,
-                output_md_name=md_name,
-                progress_callback=progress_callback,
-                **common_md,
-            )
+        def parse_single(directory: Path) -> str:
+            with rate_limiter:
+                return parse_pdf_via_api(
+                    working_pdf,
+                    token,
+                    directory,
+                    config,
+                    base_url=base_url,
+                    model_version=model_version,
+                    poll_interval=poll_interval,
+                    max_wait=max_wait,
+                    cache_enabled=cache_enabled,
+                    cache_dir=cache_dir,
+                    use_cache=use_cache,
+                    cache_file=cache_file_for_token(page_tag),
+                    save_zip_to_output=False,
+                    output_md_name=md_name,
+                    progress_callback=progress_callback,
+                    **common_md,
+                    **part_options(0),
+                )
+
+        if evidence is None and not replay_zips:
+            return parse_single(output_dir)
+        with tempfile.TemporaryDirectory(prefix=config.temp_dir_prefix) as tmp:
+            directory = Path(tmp)
+            return publish(directory, parse_single(directory))
 
     # 需要切分：片段输出到临时目录，合并后仅保留 xx.md 和 images/
     with tempfile.TemporaryDirectory(prefix=config.temp_dir_prefix) as tmp:
@@ -519,24 +646,19 @@ def _orchestrate_body(
 
         # 切分计划与缓存键映射同源：ranges 既用于实际切分，也用于推导每个片段
         # 覆盖的源页码，二者不可能错位。
-        ranges = plan_chunk_ranges(
-            num_pages,
-            size_bytes,
-            page_limit,
-            size_limit_bytes,
-            target_chunk_pages,
-            force_split=True,
+        split_paths = (
+            [] if replay_zips else split_pdf_planned(working_pdf, ranges, temp_dir)
         )
-        split_paths = split_pdf_planned(working_pdf, ranges, temp_dir)
+        part_count = len(ranges)
 
         if progress_callback is not None:
-            progress_callback("split_done", {"total_parts": len(split_paths)})
+            progress_callback("split_done", {"total_parts": part_count})
 
         part_results: dict[int, Path] = {}
 
-        def parse_one(idx: int, part_path: Path) -> tuple[int, Path | None, str | None]:
+        def parse_one(idx: int) -> tuple[int, Path | None, str | None]:
             if progress_callback is not None:
-                progress_callback("part_start", {"idx": idx, "total": len(split_paths)})
+                progress_callback("part_start", {"idx": idx, "total": part_count})
             try:
                 with rate_limiter:
                     start, end = ranges[idx]
@@ -545,7 +667,7 @@ def _orchestrate_body(
                     part_out = temp_dir / f"_part{idx}"
                     part_out.mkdir(parents=True, exist_ok=True)
                     parse_pdf_via_api(
-                        part_path,
+                        working_pdf if replay_zips else split_paths[idx],
                         token,
                         part_out,
                         config,
@@ -560,6 +682,7 @@ def _orchestrate_body(
                         cache_file=cache_file_for_token(page_tag),
                         save_zip_to_output=False,
                         **common_md,
+                        **part_options(idx),
                     )
                     return (idx, part_out, None)
             except Exception as e:  # noqa: BLE001 — 收集错误后统一汇总失败片段
@@ -572,14 +695,14 @@ def _orchestrate_body(
         failed = 0
         first_error = ""
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            futures = [ex.submit(parse_one, i, p) for i, p in enumerate(split_paths)]
+            futures = [ex.submit(parse_one, i) for i in range(part_count)]
             for fut in as_completed(futures):
                 idx, result, err = fut.result()
                 if result is not None:
                     part_results[idx] = result
                     if progress_callback is not None:
                         progress_callback(
-                            "part_complete", {"idx": idx, "total": len(split_paths)}
+                            "part_complete", {"idx": idx, "total": part_count}
                         )
                 else:
                     failed += 1
@@ -587,14 +710,10 @@ def _orchestrate_body(
                         first_error = err
 
         if failed > 0:
-            logger.error(
-                f"有 {failed}/{len(split_paths)} 个片段解析失败: {first_error}"
-            )
-            raise ParseError(
-                f"有 {failed}/{len(split_paths)} 个片段解析失败: {first_error}"
-            )
+            logger.error(f"有 {failed}/{part_count} 个片段解析失败: {first_error}")
+            raise ParseError(f"有 {failed}/{part_count} 个片段解析失败: {first_error}")
 
-        part_output_dirs = [part_results[i] for i in range(len(split_paths))]
+        part_output_dirs = [part_results[i] for i in range(part_count)]
 
         output_dir.mkdir(parents=True, exist_ok=True)
         if progress_callback is not None:
@@ -610,7 +729,4 @@ def _orchestrate_body(
             images_dir_name=config.output_images_dir,
             part_md_name=config.part_md_name,
         )
-        _publish_outputs(
-            merged_dir, output_dir, images_dir_name=config.output_images_dir
-        )
-        return merged
+        return publish(merged_dir, merged)
